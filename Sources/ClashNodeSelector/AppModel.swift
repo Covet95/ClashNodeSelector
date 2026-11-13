@@ -17,7 +17,7 @@ final class AppModel: ObservableObject {
     @Published var nodes: [NodeResult] = []
     @Published var activeGroupName = ""
     @Published var proxyAddress = ""
-    @Published var candidateLimit = 12
+    @Published var candidateLimit = 5
     @Published var sortMode: SortMode = .speed
     @Published var searchText = ""
     @Published var showConfirmation = false
@@ -45,12 +45,12 @@ final class AppModel: ObservableObject {
     }
 
     var testedSpeedCount: Int {
-        nodes.filter { $0.medianSpeed != nil }.count
+        nodes.filter { $0.singleMedianSpeed != nil && $0.routeVerified == true }.count
     }
 
     var bestNode: NodeResult? {
         nodes
-            .filter { $0.medianSpeed != nil }
+            .filter { $0.routeVerified == true && $0.medianSpeed != nil }
             .max { ($0.medianSpeed ?? 0) < ($1.medianSpeed ?? 0) }
     }
 
@@ -62,6 +62,10 @@ final class AppModel: ObservableObject {
             return (values[middle - 1] + values[middle]) / 2
         }
         return values[middle]
+    }
+
+    var estimatedMaxTrafficMB: Int {
+        candidateLimit * 97
     }
 
     var filteredNodes: [NodeResult] {
@@ -82,7 +86,10 @@ final class AppModel: ObservableObject {
             }
         case .stability:
             return filtered.sorted {
-                ($0.spreadPercent ?? .infinity) < ($1.spreadPercent ?? .infinity)
+                if $0.spreadPercent != $1.spreadPercent {
+                    return ($0.spreadPercent ?? .infinity) < ($1.spreadPercent ?? .infinity)
+                }
+                return ($0.jitterMs ?? .infinity) < ($1.jitterMs ?? .infinity)
             }
         }
     }
@@ -90,7 +97,7 @@ final class AppModel: ObservableObject {
     var confirmationTitle: String {
         switch confirmationAction {
         case .smartTest:
-            return "开始真实下载测速？"
+            return "开始智能测速？"
         case .switchNode:
             return "确认切换节点？"
         case nil:
@@ -109,8 +116,15 @@ final class AppModel: ObservableObject {
     var confirmationMessage: String {
         switch confirmationAction {
         case .smartTest:
-            let traffic = candidateLimit * 3 * 2
-            return "先对全部 \(nodes.count) 个节点做延迟检测，再对前 \(candidateLimit) 个可用节点分别下载 3 MB、重复 2 次。本轮预计产生约 \(traffic) MB 下载流量。测速时会临时切换 PROXY 节点，每个节点测试后自动恢复当前节点。"
+            return """
+            先对全部 \(nodes.count) 个节点做延迟筛选，再对前 \(candidateLimit) 个候选节点逐一测试：
+            • 验证测速流量确实经过目标节点
+            • 追加两次延迟采样，计算抖动
+            • 1 MB 预热后，自适应下载两轮（每轮最多 32 MB）
+            • 4 路并发下载，比较聚合吞吐量
+
+            本轮最多约 \(estimatedMaxTrafficMB) MB 下载流量，实际通常更少。测速会临时切换当前出站组，结束后自动恢复原节点。
+            """
         case .switchNode(let name):
             return "将把当前出站组 \(activeGroupName) 切换到「\(name)」。这会立即影响经过 Clash 的网络连接。"
         case nil:
@@ -186,7 +200,7 @@ final class AppModel: ObservableObject {
             let delays = try await client.testAllDelays(in: group.name)
             for index in nodes.indices {
                 nodes[index].delayMs = delays[nodes[index].name]
-                nodes[index].errorMessage = nil
+                nodes[index].latencySamples = delays[nodes[index].name].map { [$0] } ?? []
             }
             statusText = "延迟测试完成 · 可用 \(availableCount)/\(nodes.count)"
         } catch {
@@ -201,7 +215,7 @@ final class AppModel: ObservableObject {
         isTesting = true
         stopRequested = false
         progress = 0
-        statusText = "第一阶段：扫描全部节点延迟…"
+        statusText = "第一阶段：筛选全部节点延迟…"
 
         defer {
             isTesting = false
@@ -212,9 +226,17 @@ final class AppModel: ObservableObject {
         do {
             let delays = try await client.testAllDelays(in: group.name)
             for index in nodes.indices {
-                nodes[index].delayMs = delays[nodes[index].name]
+                let delay = delays[nodes[index].name]
+                nodes[index].delayMs = delay
+                nodes[index].latencySamples = delay.map { [$0] } ?? []
                 nodes[index].speedSamples = []
+                nodes[index].parallelSpeed = nil
+                nodes[index].adaptiveBytes = nil
+                nodes[index].bytesDownloaded = 0
+                nodes[index].routeVerified = nil
+                nodes[index].routeDescription = nil
                 nodes[index].errorMessage = nil
+                nodes[index].warningMessage = nil
             }
 
             let candidates = nodes
@@ -237,43 +259,68 @@ final class AppModel: ObservableObject {
                 let observed = try await client.currentSelection(group: group.name)
                 if observed != originalNode {
                     stopRequested = true
-                    stopMessage = "检测到 Clash 当前节点被手动修改，已停止测速并保留你的选择"
+                    stopMessage = "检测到你在 Clash 中手动切换了节点，已停止测速并保留你的选择"
                     break
                 }
 
-                statusText = "第二阶段：测速 \(index + 1)/\(candidateList.count) · \(candidate.name)"
-                var switchedByThisTest = false
-                var samples: [Double] = []
+                statusText = "第二阶段：验证路由 \(index + 1)/\(candidateList.count) · \(candidate.name)"
+                var routePassed = false
 
                 do {
                     if candidate.name != originalNode {
                         try await client.selectNode(candidate.name, in: group.name)
-                        switchedByThisTest = true
                         updateGroupSelection(candidate.name)
-                        try await Task.sleep(nanoseconds: 350_000_000)
+                        try await Task.sleep(nanoseconds: 300_000_000)
                     }
 
-                    for round in 1...2 {
+                    let selected = try await client.currentSelection(group: group.name)
+                    guard selected == candidate.name else {
+                        throw MihomoError.invalidResponse("节点切换后，Mihomo 返回的当前节点与候选节点不一致")
+                    }
+
+                    let route = try await client.verifyRoute(for: candidate.name, through: proxyAddress)
+                    routePassed = true
+                    updateNode(candidate.name) {
+                        $0.routeVerified = true
+                        $0.routeDescription = route.chains.joined(separator: " → ")
+                    }
+
+                    statusText = "第三阶段：延迟与抖动 \(index + 1)/\(candidateList.count) · \(candidate.name)"
+                    var latencySamples = [delays[candidate.name] ?? 0].filter { $0 > 0 }
+                    for _ in 0..<2 {
                         if stopRequested { break }
-                        let sample = try await client.downloadTest(bytes: 3_000_000, throughProxy: proxyAddress)
-                        samples.append(sample.megabytesPerSecond)
-                        updateNode(candidate.name) {
-                            $0.speedSamples = samples
-                            $0.errorMessage = nil
+                        if let delay = try? await client.testNodeDelay(candidate.name) {
+                            latencySamples.append(delay)
                         }
-                        progress = (Double(index) + Double(round) / 2) / Double(candidateList.count)
+                    }
+                    updateNode(candidate.name) {
+                        $0.latencySamples = latencySamples
+                        if !latencySamples.isEmpty {
+                            $0.delayMs = median(latencySamples)
+                        }
                     }
 
-                    if samples.isEmpty && stopRequested {
-                        updateNode(candidate.name) { $0.errorMessage = "用户停止" }
+                    if !stopRequested {
+                        statusText = "第四阶段：自适应下载与并发测试 \(index + 1)/\(candidateList.count) · \(candidate.name)"
+                        let speed = try await client.adaptiveSpeedTest(throughProxy: proxyAddress)
+                        updateNode(candidate.name) {
+                            $0.speedSamples = speed.sampleSpeeds
+                            $0.parallelSpeed = speed.parallelSpeed
+                            $0.adaptiveBytes = speed.adaptiveBytes
+                            $0.bytesDownloaded = speed.totalBytes
+                            $0.warningMessage = speed.parallelError
+                        }
                     }
                 } catch {
-                    updateNode(candidate.name) { $0.errorMessage = error.localizedDescription }
+                    updateNode(candidate.name) {
+                        $0.routeVerified = routePassed ? true : false
+                        $0.errorMessage = error.localizedDescription
+                    }
                 }
 
                 do {
                     let current = try await client.currentSelection(group: group.name)
-                    if switchedByThisTest && current == candidate.name {
+                    if current == candidate.name && current != originalNode {
                         try await client.selectNode(originalNode, in: group.name)
                         updateGroupSelection(originalNode)
                         try await Task.sleep(nanoseconds: 250_000_000)
@@ -283,34 +330,31 @@ final class AppModel: ObservableObject {
                     }
 
                     let verified = try await client.currentSelection(group: group.name)
-                    if !stopRequested && verified != originalNode {
+                    if verified != originalNode && !stopRequested {
                         stopRequested = true
-                        stopMessage = "无法确认原节点已恢复，请检查 Clash 当前选择"
+                        stopMessage = "无法确认原节点已恢复，请在 Clash Verge 中检查当前选择"
                     }
                 } catch {
-                    if switchedByThisTest {
-                        do {
-                            try await client.selectNode(originalNode, in: group.name)
-                            updateGroupSelection(originalNode)
-                            stopMessage = "测速中连接异常，已尝试恢复开始前的节点"
-                        } catch {
-                            errorMessage = "自动恢复原节点失败：\(error.localizedDescription)"
-                            showError = true
-                            stopMessage = "原节点恢复失败，请在 Clash Verge 中手动检查"
-                        }
-                    } else {
-                        stopMessage = "读取当前节点失败，已停止后续测速"
+                    do {
+                        try await client.selectNode(originalNode, in: group.name)
+                        updateGroupSelection(originalNode)
+                        stopMessage = "测速期间连接异常，已尝试恢复原节点"
+                    } catch {
+                        errorMessage = "自动恢复原节点失败：\(error.localizedDescription)"
+                        showError = true
+                        stopMessage = "原节点恢复失败，请在 Clash Verge 中手动检查"
                     }
                     stopRequested = true
                 }
 
+                progress = Double(index + 1) / Double(candidateList.count)
                 if stopRequested { break }
             }
 
             if stopRequested {
-                statusText = stopMessage ?? "测速已停止 · 原节点已恢复"
+                statusText = stopMessage ?? "测速已停止 · 已尽力恢复原节点"
             } else {
-                statusText = "智能测速完成 · 已恢复开始前的节点 · 实测 \(testedSpeedCount) 个"
+                statusText = "智能测速完成 · 路由验证通过 \(testedSpeedCount)/\(candidateList.count) 个 · 已恢复原节点"
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -321,7 +365,7 @@ final class AppModel: ObservableObject {
 
     func requestStop() {
         stopRequested = true
-        statusText = "正在停止：当前下载完成后恢复原节点…"
+        statusText = "正在停止：当前请求结束后恢复原节点…"
     }
 
     func switchNode(_ name: String) async {
@@ -334,6 +378,15 @@ final class AppModel: ObservableObject {
             errorMessage = error.localizedDescription
             showError = true
         }
+    }
+
+    private func median(_ values: [Double]) -> Double {
+        let sorted = values.sorted()
+        let middle = sorted.count / 2
+        if sorted.count.isMultiple(of: 2) {
+            return (sorted[middle - 1] + sorted[middle]) / 2
+        }
+        return sorted[middle]
     }
 
     private func updateGroupSelection(_ name: String) {

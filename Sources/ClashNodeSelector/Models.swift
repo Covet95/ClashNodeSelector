@@ -24,7 +24,18 @@ struct CoreSnapshot {
     let proxyAddress: String
 }
 
-struct DownloadSample {
+struct DownloadSample: Sendable {
+    let bytes: Double
+    let totalDuration: Double
+    let bodyDuration: Double
+    let bytesPerSecond: Double
+
+    var megabytesPerSecond: Double {
+        bytesPerSecond / 1_000_000
+    }
+}
+
+struct ParallelDownloadResult: Sendable {
     let bytes: Double
     let duration: Double
     let bytesPerSecond: Double
@@ -34,16 +45,38 @@ struct DownloadSample {
     }
 }
 
+struct AdaptiveSpeedResult: Sendable {
+    let pilot: DownloadSample
+    let sampleSpeeds: [Double]
+    let parallelSpeed: Double?
+    let adaptiveBytes: Int
+    let totalBytes: Double
+    let parallelError: String?
+}
+
+struct RouteVerification: Sendable {
+    let host: String
+    let chains: [String]
+    let rule: String
+}
+
 struct NodeResult: Identifiable, Hashable {
     var name: String
     var type: String
     var delayMs: Double?
+    var latencySamples: [Double] = []
     var speedSamples: [Double] = []
+    var parallelSpeed: Double?
+    var adaptiveBytes: Int?
+    var bytesDownloaded: Double = 0
+    var routeVerified: Bool?
+    var routeDescription: String?
     var errorMessage: String?
+    var warningMessage: String?
 
     var id: String { name }
 
-    var medianSpeed: Double? {
+    var singleMedianSpeed: Double? {
         guard !speedSamples.isEmpty else { return nil }
         let values = speedSamples.sorted()
         let middle = values.count / 2
@@ -53,11 +86,22 @@ struct NodeResult: Identifiable, Hashable {
         return values[middle]
     }
 
+    var medianSpeed: Double? {
+        parallelSpeed ?? singleMedianSpeed
+    }
+
     var spreadPercent: Double? {
         guard speedSamples.count >= 2 else { return nil }
         let average = speedSamples.reduce(0, +) / Double(speedSamples.count)
         guard average > 0 else { return nil }
         return ((speedSamples.max() ?? average) - (speedSamples.min() ?? average)) / average * 100
+    }
+
+    var jitterMs: Double? {
+        guard latencySamples.count >= 2 else { return nil }
+        let differences = zip(latencySamples, latencySamples.dropFirst()).map { abs($0 - $1) }
+        guard !differences.isEmpty else { return nil }
+        return differences.reduce(0, +) / Double(differences.count)
     }
 
     var isAvailable: Bool {
@@ -66,8 +110,8 @@ struct NodeResult: Identifiable, Hashable {
 
     var stabilityLabel: String {
         guard let spreadPercent else { return speedSamples.isEmpty ? "待测速" : "样本不足" }
-        if spreadPercent <= 15 { return "波动较小" }
-        if spreadPercent <= 35 { return "波动一般" }
+        if spreadPercent <= 15 { return "稳定" }
+        if spreadPercent <= 35 { return "一般" }
         return "波动较大"
     }
 }

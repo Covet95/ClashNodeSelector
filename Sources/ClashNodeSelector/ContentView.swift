@@ -57,7 +57,7 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("Clash 节点测速")
                     .font(.system(size: 20, weight: .semibold))
-                Text("真实下载速度 · 稳定性 · 智能选择")
+                Text("真实下载速度 · 路由验证 · 稳定性")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }
@@ -129,7 +129,7 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Label("当前规则出口：\(model.activeGroupName.isEmpty ? "读取中" : model.activeGroupName)", systemImage: "arrow.triangle.branch")
+                Label("测速路由组：\(model.activeGroupName.isEmpty ? "读取中" : model.activeGroupName)", systemImage: "arrow.triangle.branch")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 10)
@@ -139,9 +139,9 @@ struct ContentView: View {
 
             HStack(spacing: 12) {
                 Picker("速度复测数量", selection: $model.candidateLimit) {
+                    Text("前 5 个").tag(5)
                     Text("前 8 个").tag(8)
                     Text("前 12 个").tag(12)
-                    Text("前 16 个").tag(16)
                 }
                 .pickerStyle(.menu)
                 .frame(width: 145)
@@ -173,8 +173,8 @@ struct ContentView: View {
 
                 Spacer()
 
-                Text("每节点 3 MB × 2 次")
-                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                Text("1MB 预热 · 自适应单连接 ×2 · 4 路并发")
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
                     .foregroundStyle(.secondary)
             }
 
@@ -184,7 +184,7 @@ struct ContentView: View {
                     .tint(Color.accentColor)
             }
 
-            Text("说明：测速会临时切换当前出站节点，每个节点完成后自动恢复。前 \(model.candidateLimit) 个节点约产生 \(model.candidateLimit * 6) MB 下载流量；两次短测的波动不代表长期稳定性。")
+            Text("说明：先验证下载请求确实经过候选节点，再测自适应单连接与 4 路并发速度。每个节点完成后自动恢复原节点；本轮最多约 \(model.estimatedMaxTrafficMB) MB，实际流量通常更少。UDP 丢包和上传速度暂未纳入本轮。")
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -218,7 +218,7 @@ struct ContentView: View {
                         .font(.system(size: 14, weight: .semibold))
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Text("延迟 \(best.delayMs.map { String(format: "%.0f ms", $0) } ?? "—") · \(best.stabilityLabel)")
+                    Text("延迟 \(best.delayMs.map { String(format: "%.0f ms", $0) } ?? "—") · 抖动 \(best.jitterMs.map { String(format: "%.1f ms", $0) } ?? "—") · \(best.stabilityLabel)")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
@@ -228,9 +228,14 @@ struct ContentView: View {
                 VStack(alignment: .trailing, spacing: 2) {
                     Text(String(format: "%.2f", speed))
                         .font(.system(size: 27, weight: .bold, design: .rounded).monospacedDigit())
-                    Text("MB/s")
+                    Text(best.parallelSpeed != nil ? "MB/s · 4 路并发" : "MB/s · 单连接")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(.secondary)
+                    if let single = best.singleMedianSpeed {
+                        Text("单连接 \(String(format: "%.2f", single)) MB/s")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Button {
@@ -296,11 +301,13 @@ struct ContentView: View {
             HStack(spacing: 10) {
                 Text("排名").frame(width: 38, alignment: .leading)
                 Text("节点名称").frame(maxWidth: .infinity, alignment: .leading)
-                Text("延迟").frame(width: 90, alignment: .trailing)
-                Text("下载速度").frame(width: 112, alignment: .trailing)
-                Text("本轮波动").frame(width: 90, alignment: .trailing)
-                Text("状态").frame(width: 80, alignment: .center)
-                Text("").frame(width: 78)
+                Text("延迟").frame(width: 72, alignment: .trailing)
+                Text("抖动").frame(width: 70, alignment: .trailing)
+                Text("单连接").frame(width: 100, alignment: .trailing)
+                Text("4 路并发").frame(width: 105, alignment: .trailing)
+                Text("波动").frame(width: 75, alignment: .trailing)
+                Text("状态").frame(width: 88, alignment: .center)
+                Text("").frame(width: 70)
             }
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(.secondary)
@@ -402,8 +409,18 @@ private struct NodeRow: View {
         return String(format: "%.0f ms", delay)
     }
 
-    private var speedText: String {
-        guard let speed = node.medianSpeed else { return "—" }
+    private var jitterText: String {
+        guard let jitter = node.jitterMs else { return "—" }
+        return String(format: "%.1f ms", jitter)
+    }
+
+    private var singleSpeedText: String {
+        guard let speed = node.singleMedianSpeed else { return "—" }
+        return String(format: "%.2f MB/s", speed)
+    }
+
+    private var parallelSpeedText: String {
+        guard let speed = node.parallelSpeed else { return "—" }
         return String(format: "%.2f MB/s", speed)
     }
 
@@ -413,8 +430,11 @@ private struct NodeRow: View {
     }
 
     private var statusText: String {
+        if node.routeVerified == false { return "路由未通过" }
         if node.errorMessage != nil { return "测速失败" }
-        if node.medianSpeed != nil { return node.stabilityLabel }
+        if node.parallelSpeed != nil { return node.stabilityLabel }
+        if node.singleMedianSpeed != nil { return "单连接完成" }
+        if node.routeVerified == true { return "路由已验证" }
         if node.delayMs == nil { return "待检测" }
         if node.isAvailable { return "待测速" }
         return "不可用"
@@ -446,34 +466,44 @@ private struct NodeRow: View {
             Text(latencyText)
                 .font(.system(size: 10, design: .rounded).monospacedDigit())
                 .foregroundStyle(node.isAvailable ? Color.primary : Color.secondary)
-                .frame(width: 90, alignment: .trailing)
+                .frame(width: 72, alignment: .trailing)
 
-            Text(speedText)
-                .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
-                .foregroundStyle(node.medianSpeed == nil ? Color.secondary : Color.primary)
-                .frame(width: 112, alignment: .trailing)
+            Text(jitterText)
+                .font(.system(size: 10, design: .rounded).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 70, alignment: .trailing)
+
+            Text(singleSpeedText)
+                .font(.system(size: 10, weight: .medium, design: .rounded).monospacedDigit())
+                .foregroundStyle(node.singleMedianSpeed == nil ? Color.secondary : Color.primary)
+                .frame(width: 100, alignment: .trailing)
+
+            Text(parallelSpeedText)
+                .font(.system(size: 10, weight: .semibold, design: .rounded).monospacedDigit())
+                .foregroundStyle(node.parallelSpeed == nil ? Color.secondary : Color.primary)
+                .frame(width: 105, alignment: .trailing)
 
             Text(variationText)
                 .font(.system(size: 10, design: .rounded).monospacedDigit())
                 .foregroundStyle(.secondary)
-                .frame(width: 90, alignment: .trailing)
+                .frame(width: 75, alignment: .trailing)
 
             Text(statusText)
                 .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(node.errorMessage != nil ? Color.orange : Color.secondary)
-                .frame(width: 80, alignment: .center)
-                .help(node.errorMessage ?? "")
+                .foregroundStyle(node.routeVerified == false || node.errorMessage != nil ? Color.orange : Color.secondary)
+                .frame(width: 88, alignment: .center)
+                .help([node.routeDescription, node.errorMessage, node.warningMessage].compactMap { $0 }.joined(separator: "\n"))
 
             if node.name == currentNode {
                 Text("正在使用")
                     .font(.system(size: 9, weight: .medium))
                     .foregroundStyle(.secondary)
-                    .frame(width: 78)
+                    .frame(width: 70)
             } else {
                 Button("切换", action: onSwitch)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .frame(width: 78)
+                    .frame(width: 70)
                     .disabled(!node.isAvailable)
             }
         }

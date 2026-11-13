@@ -5,7 +5,7 @@ struct ClashNodeSelectorApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
-                .frame(minWidth: 1040, minHeight: 720)
+                .frame(minWidth: 1160, minHeight: 800)
         }
         .windowResizability(.automatic)
     }

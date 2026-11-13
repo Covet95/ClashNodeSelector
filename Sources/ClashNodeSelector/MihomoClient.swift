@@ -7,6 +7,8 @@ enum MihomoError: LocalizedError {
     case invalidResponse(String)
     case noUsableGroup
     case invalidDownloadResponse
+    case routeNotVerified
+    case routeMismatch([String])
 
     var errorDescription: String? {
         switch self {
@@ -19,14 +21,20 @@ enum MihomoError: LocalizedError {
         case .noUsableGroup:
             return "没有找到当前规则实际使用的 Selector 节点组"
         case .invalidDownloadResponse:
-            return "下载测速服务没有返回完整的测试文件"
+            return "测速服务器没有返回完整的测试文件"
+        case .routeNotVerified:
+            return "没有观察到测速连接，无法确认流量经过目标节点；本次不记录速度"
+        case .routeMismatch(let chains):
+            let actual = chains.isEmpty ? "未知出口" : chains.joined(separator: " → ")
+            return "测速请求实际经过「\(actual)」，不是当前候选节点；已跳过速度记录"
         }
     }
 }
 
-struct MihomoClient {
+struct MihomoClient: Sendable {
     private let socketPath: String
     private let delayURL = "https://www.gstatic.com/generate_204"
+    private let downloadHost = "speed.cloudflare.com"
     private let downloadURL = "https://speed.cloudflare.com/__down"
 
     init() {
@@ -46,15 +54,14 @@ struct MihomoClient {
             throw MihomoError.socketUnavailable(socketPath)
         }
 
-        let versionData = try await apiRequest("/version")
-        let versionObject = try jsonObject(versionData)
+        let versionObject = try jsonObject(await apiRequest("/version"))
         let version = versionObject["version"] as? String ?? "Mihomo"
 
-        let configData = try await apiRequest("/configs")
-        let config = try jsonObject(configData)
+        let config = try jsonObject(await apiRequest("/configs"))
         let mixedPort = config["mixed-port"] as? Int ?? 0
         let httpPort = config["port"] as? Int ?? 0
         let socksPort = config["socks-port"] as? Int ?? 0
+
         let proxyAddress: String
         if mixedPort > 0 {
             proxyAddress = "http://127.0.0.1:\(mixedPort)"
@@ -65,20 +72,19 @@ struct MihomoClient {
         } else {
             throw MihomoError.invalidResponse("没有找到可用于下载测速的本地 HTTP/SOCKS 代理端口")
         }
+        let mode = (config["mode"] as? String ?? "rule").lowercased()
 
-        let proxyData = try await apiRequest("/proxies")
-        let root = try jsonObject(proxyData)
+        let root = try jsonObject(await apiRequest("/proxies"))
         guard let proxyMap = root["proxies"] as? [String: [String: Any]] else {
             throw MihomoError.invalidResponse("缺少 proxies 字段")
         }
 
         let groups = proxyMap.compactMap { name, value -> ProxyGroup? in
-            guard let members = value["all"] as? [String] else { return nil }
-            let type = value["type"] as? String ?? "Unknown"
-            guard type == "Selector" else { return nil }
+            guard let members = value["all"] as? [String],
+                  (value["type"] as? String) == "Selector" else { return nil }
             return ProxyGroup(
                 name: name,
-                type: type,
+                type: "Selector",
                 current: value["now"] as? String ?? "",
                 members: members
             )
@@ -88,14 +94,26 @@ struct MihomoClient {
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
 
-        let rulesData = try? await apiRequest("/rules")
-        let rulesRoot = rulesData.flatMap { try? jsonObject($0) }
+        let rulesRoot = try? jsonObject(await apiRequest("/rules"))
         let rules = rulesRoot?["rules"] as? [[String: Any]] ?? []
         let matchGroup = rules.first {
             ($0["type"] as? String)?.lowercased() == "match"
         }?["proxy"] as? String
 
-        let activeGroup = groups.first(where: { $0.name == matchGroup })?.name
+        let observedRoute = try? await observeRoute(throughProxy: proxyAddress)
+        let routeNode = observedRoute?.chains.first(where: { name in
+            guard let info = proxyMap[name] else { return false }
+            return (info["type"] as? String)?.lowercased() != "selector"
+        })
+        let routeGroup = observedRoute?.chains.first(where: { groupName in
+            guard let group = groups.first(where: { $0.name == groupName }),
+                  let routeNode else { return false }
+            return group.members.contains(routeNode)
+        })
+
+        let activeGroup = routeGroup
+            ?? (mode == "global" ? groups.first(where: { $0.name == "GLOBAL" })?.name : nil)
+            ?? groups.first(where: { $0.name == matchGroup })?.name
             ?? groups.first(where: { $0.name == "PROXY" })?.name
             ?? groups.first?.name
 
@@ -126,8 +144,7 @@ struct MihomoClient {
     }
 
     func currentSelection(group: String) async throws -> String {
-        let data = try await apiRequest("/proxies/\(pathSegment(group))")
-        let object = try jsonObject(data)
+        let object = try jsonObject(await apiRequest("/proxies/\(pathSegment(group))"))
         guard let name = object["now"] as? String else {
             throw MihomoError.invalidResponse("节点组没有返回当前选择")
         }
@@ -156,13 +173,13 @@ struct MihomoClient {
                 URLQueryItem(name: "timeout", value: "6000")
             ]
         )
-        let data = try await apiRequest(path)
-        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        let object = try JSONSerialization.jsonObject(with: await apiRequest(path))
+        guard let values = object as? [String: Any] else {
             throw MihomoError.invalidResponse("延迟测试结果不是对象")
         }
 
         var results: [String: Double] = [:]
-        for (name, value) in object {
+        for (name, value) in values {
             if let number = value as? NSNumber {
                 results[name] = number.doubleValue
             }
@@ -170,10 +187,130 @@ struct MihomoClient {
         return results
     }
 
+    func testNodeDelay(_ node: String) async throws -> Double {
+        let path = makePath(
+            "/proxies/\(node)/delay",
+            query: [
+                URLQueryItem(name: "url", value: delayURL),
+                URLQueryItem(name: "timeout", value: "5000")
+            ]
+        )
+        let object = try jsonObject(await apiRequest(path))
+        guard let delay = object["delay"] as? NSNumber, delay.doubleValue > 0 else {
+            throw MihomoError.invalidResponse("节点没有返回有效延迟")
+        }
+        return delay.doubleValue
+    }
+
+    func verifyRoute(for node: String, through proxyAddress: String) async throws -> RouteVerification {
+        let route = try await observeRoute(throughProxy: proxyAddress)
+        guard route.chains.contains(node) else {
+            throw MihomoError.routeMismatch(route.chains)
+        }
+        return route
+    }
+
+    private func observeRoute(throughProxy proxyAddress: String) async throws -> RouteVerification {
+        let baseline = try await connectionIDs()
+        let nonce = UUID().uuidString
+        let url = "\(downloadURL)?bytes=1000000&routeprobe=\(nonce)"
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+        process.arguments = [
+            "--silent", "--show-error", "--location",
+            "--noproxy", "",
+            "--proxy", proxyAddress,
+            "--limit-rate", "32K",
+            "--connect-timeout", "5",
+            "--max-time", "10",
+            "--output", "/dev/null",
+            url
+        ]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+
+        do {
+            try process.run()
+        } catch {
+            throw MihomoError.commandFailed("无法启动路由验证请求：\(error.localizedDescription)")
+        }
+        defer {
+            if process.isRunning {
+                process.terminate()
+                process.waitUntilExit()
+            }
+        }
+
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline && process.isRunning {
+            if let connections = try? await fetchConnections() {
+                for connection in connections {
+                    let identifier = connection["id"] as? String ?? ""
+                    guard !baseline.contains(identifier) else { continue }
+
+                    let metadata = connection["metadata"] as? [String: Any] ?? [:]
+                    let host = metadata["host"] as? String
+                        ?? metadata["sniffHost"] as? String
+                        ?? ""
+                    guard host.localizedCaseInsensitiveContains(downloadHost) else { continue }
+
+                    let chains = connection["chains"] as? [String] ?? []
+                    let rule = connection["rule"] as? String ?? ""
+                    process.terminate()
+                    process.waitUntilExit()
+                    return RouteVerification(host: host, chains: chains, rule: rule)
+                }
+            }
+            try await Task.sleep(nanoseconds: 80_000_000)
+        }
+
+        throw MihomoError.routeNotVerified
+    }
+
+    func adaptiveSpeedTest(throughProxy proxyAddress: String) async throws -> AdaptiveSpeedResult {
+        let pilot = try await downloadTest(bytes: 1_000_000, throughProxy: proxyAddress)
+
+        let estimatedBytes = pilot.bodyDuration < 0.08
+            ? 32_000_000
+            : Int(pilot.bytesPerSecond * 1.0)
+        let adaptiveBytes = min(32_000_000, max(2_000_000, estimatedBytes))
+
+        let first = try await downloadTest(bytes: adaptiveBytes, throughProxy: proxyAddress)
+        let second = try await downloadTest(bytes: adaptiveBytes, throughProxy: proxyAddress)
+        let sampleSpeeds = [first.megabytesPerSecond, second.megabytesPerSecond]
+
+        let perConnectionBytes = min(8_000_000, max(2_000_000, adaptiveBytes / 4))
+        var parallelSpeed: Double?
+        var parallelError: String?
+        var parallelBytes = 0.0
+
+        do {
+            let parallel = try await parallelDownloadTest(
+                perConnectionBytes: perConnectionBytes,
+                connections: 4,
+                throughProxy: proxyAddress
+            )
+            parallelSpeed = parallel.megabytesPerSecond
+            parallelBytes = parallel.bytes
+        } catch {
+            parallelError = error.localizedDescription
+        }
+
+        return AdaptiveSpeedResult(
+            pilot: pilot,
+            sampleSpeeds: sampleSpeeds,
+            parallelSpeed: parallelSpeed,
+            adaptiveBytes: adaptiveBytes,
+            totalBytes: pilot.bytes + first.bytes + second.bytes + parallelBytes,
+            parallelError: parallelError
+        )
+    }
+
     func downloadTest(bytes: Int, throughProxy proxyAddress: String) async throws -> DownloadSample {
         let nonce = UUID().uuidString
         let url = "\(downloadURL)?bytes=\(bytes)&nonce=\(nonce)"
-        let format = "%{http_code}\\n%{size_download}\\n%{time_total}\\n%{speed_download}\\n"
+        let format = "%{http_code}\n%{size_download}\n%{time_total}\n%{time_starttransfer}\n"
         let output = try await curl([
             "--silent", "--show-error", "--location",
             "--noproxy", "",
@@ -189,26 +326,70 @@ struct MihomoClient {
         guard lines.count >= 4,
               let status = Int(lines[0]),
               let received = Double(lines[1]),
-              let duration = Double(lines[2]),
-              let bytesPerSecond = Double(lines[3]),
+              let totalDuration = Double(lines[2]),
+              let startTransfer = Double(lines[3]),
               status == 200,
               received >= Double(bytes) * 0.95,
-              duration > 0,
-              bytesPerSecond > 0 else {
+              totalDuration > 0,
+              totalDuration >= startTransfer else {
             throw MihomoError.invalidDownloadResponse
         }
 
+        let bodyDuration = max(totalDuration - startTransfer, 0.001)
         return DownloadSample(
             bytes: received,
-            duration: duration,
-            bytesPerSecond: bytesPerSecond
+            totalDuration: totalDuration,
+            bodyDuration: bodyDuration,
+            bytesPerSecond: received / bodyDuration
         )
     }
 
-    private func apiRequest(_ path: String) async throws -> Data {
+    private func parallelDownloadTest(
+        perConnectionBytes: Int,
+        connections: Int,
+        throughProxy proxyAddress: String
+    ) async throws -> ParallelDownloadResult {
+        let start = ProcessInfo.processInfo.systemUptime
+        let samples = try await withThrowingTaskGroup(of: DownloadSample.self) { group in
+            for _ in 0..<connections {
+                group.addTask {
+                    try await self.downloadTest(bytes: perConnectionBytes, throughProxy: proxyAddress)
+                }
+            }
+
+            var values: [DownloadSample] = []
+            for try await sample in group {
+                values.append(sample)
+            }
+            return values
+        }
+
+        let elapsed = max(ProcessInfo.processInfo.systemUptime - start, 0.001)
+        let totalBytes = samples.reduce(0) { $0 + $1.bytes }
+        return ParallelDownloadResult(
+            bytes: totalBytes,
+            duration: elapsed,
+            bytesPerSecond: totalBytes / elapsed
+        )
+    }
+
+    private func connectionIDs() async throws -> Set<String> {
+        Set(try await fetchConnections().compactMap { $0["id"] as? String })
+    }
+
+    private func fetchConnections() async throws -> [[String: Any]] {
+        let data = try await apiRequest("/connections", timeout: 2)
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let connections = object["connections"] as? [[String: Any]] else {
+            throw MihomoError.invalidResponse("connections 接口结构不正确")
+        }
+        return connections
+    }
+
+    private func apiRequest(_ path: String, timeout: Int = 10) async throws -> Data {
         let output = try await curl([
             "--silent", "--show-error", "--fail",
-            "--max-time", "10",
+            "--max-time", String(timeout),
             "--unix-socket", socketPath,
             "http://localhost\(path)"
         ])
@@ -237,7 +418,7 @@ struct MihomoClient {
     }
 
     private func curl(_ arguments: [String]) async throws -> String {
-        try await withCheckedThrowingContinuation { continuation in
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
             DispatchQueue.global(qos: .utility).async {
                 let process = Process()
                 let stdout = Pipe()
@@ -256,7 +437,11 @@ struct MihomoClient {
                     let output = String(decoding: outputData, as: UTF8.self)
                     let error = String(decoding: errorData, as: UTF8.self)
                     guard process.terminationStatus == 0 else {
-                        continuation.resume(throwing: MihomoError.commandFailed(error.trimmingCharacters(in: .whitespacesAndNewlines)))
+                        continuation.resume(
+                            throwing: MihomoError.commandFailed(
+                                error.trimmingCharacters(in: .whitespacesAndNewlines)
+                            )
+                        )
                         return
                     }
                     continuation.resume(returning: output)
