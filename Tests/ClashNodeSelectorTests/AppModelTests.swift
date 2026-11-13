@@ -9,8 +9,6 @@ private final class MockMihomoClient: MihomoControlling, @unchecked Sendable {
     var isolatedDelays: [String: [Double]] = [:]
     var routeVerifier: (String) throws -> RouteVerification
     var speedRunner: (String) async throws -> AdaptiveSpeedResult
-    var onSelectNode: ((String, String) -> Void)?
-    var selectHistory: [(group: String, node: String)] = []
     var syncRestored: [(group: String, node: String)] = []
 
     init(
@@ -50,12 +48,9 @@ private final class MockMihomoClient: MihomoControlling, @unchecked Sendable {
     }
 
     func selectNode(_ node: String, in group: String, settings: ControllerSettings) async throws {
-        let hook: ((String, String) -> Void)? = lock.withLock {
+        lock.withLock {
             currentSelections[group] = node
-            selectHistory.append((group, node))
-            return onSelectNode
         }
-        hook?(group, node)
     }
 
     func restoreNodeSync(_ node: String, in group: String, settings: ControllerSettings) throws {

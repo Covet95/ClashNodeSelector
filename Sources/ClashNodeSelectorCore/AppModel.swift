@@ -1,5 +1,5 @@
+import Combine
 import Foundation
-import SwiftUI
 
 public enum ConfirmationAction: Equatable {
     case smartTest
@@ -139,10 +139,6 @@ public final class AppModel: ObservableObject {
         default:
             return previewCandidateCount * 114
         }
-    }
-
-    public var hasPendingRestoration: Bool {
-        pendingRestoration != nil
     }
 
     public var filteredNodes: [NodeResult] {

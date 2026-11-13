@@ -54,14 +54,6 @@ public enum ControllerEndpoint: Equatable, Sendable {
         }
     }
 
-    public var secret: String? {
-        switch self {
-        case .unixSocket(_, let secret), .http(_, let secret):
-            guard let secret, !secret.isEmpty else { return nil }
-            return secret
-        }
-    }
-
     public static func defaultSocketCandidates(
         uid: uid_t = getuid(),
         environment: [String: String] = ProcessInfo.processInfo.environment

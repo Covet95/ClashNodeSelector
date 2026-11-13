@@ -496,7 +496,6 @@ public struct MihomoClient: MihomoControlling, Sendable {
     ) async throws -> (ParallelDownloadResult, Double?) {
         final class AggregateProgress: @unchecked Sendable {
             let lock = NSLock()
-            let startTime = ProcessInfo.processInfo.systemUptime
             var streamBytes: [Int: Double] = [:]
             var firstDataTime: Double?
             var lastReportTime: Double = 0
