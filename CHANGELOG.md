@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0 - 2026-11-13
+
+- Replace per-request `curl` API calls with native in-process Unix socket and HTTP controller transport (supporting `Bearer` Secret and proxy credentials).
+- Switch download speed tests to streaming steady-state measurement with warmup trimming, aligning single-connection and 4-connection metrics and enabling instant cancellation.
+- Add loaded latency probing during 4-connection downloads, isolated 3-sample jitter measurement, and clear timeout vs untested node states.
+- Support Selector group switching, nested Selector auto-resolution, Direct mode / rule bypass warnings, custom speed-test URLs, baseline current-node inclusion, filtered/single-node testing, and Markdown/CSV export.
+- Restore the original node safely on app termination (`applicationShouldTerminate`) and discard results if an external switch occurs mid-download.
+- Split core logic into `ClashNodeSelectorCore` and add unit tests in `ClashNodeSelectorTests`.
+
 ## 0.2.0 - 2026-11-13
 
 - Replace fixed 3 MB × 2 download checks with an adaptive single-connection test.
@@ -14,8 +23,5 @@
 
 ### Known limits
 
-- Download tests currently use Cloudflare's speed endpoint.
-- Upload throughput, UDP packet loss, loaded latency, and long-term history are not included yet.
-- Two single-connection samples are suitable for shortlisting, not a statistical guarantee of long-term stability.
-- The four-connection result is an application-level aggregate estimate and includes process/connection startup overhead.
-- A candidate is not ranked when its actual Mihomo connection chain cannot be verified.
+- Upload throughput, UDP packet loss, and long-term multi-day trend charts are not included yet.
+- Default Cloudflare endpoint results can reflect route and peering to Cloudflare unless a custom URL is configured.

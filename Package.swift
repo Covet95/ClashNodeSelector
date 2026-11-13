@@ -8,7 +8,17 @@ let package = Package(
         .executable(name: "ClashNodeSelector", targets: ["ClashNodeSelector"])
     ],
     targets: [
-        .executableTarget(name: "ClashNodeSelector")
+        .target(
+            name: "ClashNodeSelectorCore"
+        ),
+        .executableTarget(
+            name: "ClashNodeSelector",
+            dependencies: ["ClashNodeSelectorCore"]
+        ),
+        .testTarget(
+            name: "ClashNodeSelectorTests",
+            dependencies: ["ClashNodeSelectorCore"]
+        )
     ],
     swiftLanguageModes: [.v5]
 )
