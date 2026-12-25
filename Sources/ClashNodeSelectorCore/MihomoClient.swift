@@ -1,5 +1,15 @@
 import Foundation
 
+public struct BurstProbeResult: Sendable {
+    public let sample: DownloadSample
+    public let route: RouteVerification
+
+    public init(sample: DownloadSample, route: RouteVerification) {
+        self.sample = sample
+        self.route = route
+    }
+}
+
 public protocol MihomoControlling: Sendable {
     func fetchSnapshot(settings: ControllerSettings) async throws -> CoreSnapshot
     func currentSelection(group: String, settings: ControllerSettings) async throws -> String
@@ -7,19 +17,63 @@ public protocol MihomoControlling: Sendable {
     func restoreNodeSync(_ node: String, in group: String, settings: ControllerSettings) throws
     func testAllDelays(in group: String, settings: ControllerSettings) async throws -> [String: Double]
     func testNodeDelay(_ node: String, settings: ControllerSettings) async throws -> Double
+    func testNodeDelay(
+        _ node: String,
+        url: String,
+        expectedStatus: String?,
+        timeoutMs: Int,
+        settings: ControllerSettings
+    ) async throws -> Double
     func verifyRoute(
         for node: String,
         through proxyAddress: String,
         target: SpeedTarget,
         settings: ControllerSettings
     ) async throws -> RouteVerification
+    func fastBurstTest(
+        nodeName: String,
+        throughProxy proxyAddress: String,
+        target: SpeedTarget,
+        durationSeconds: Double,
+        maxBytes: Int,
+        settings: ControllerSettings,
+        onProgress: @escaping @Sendable (_ liveBytesPerSecond: Double?) -> Void
+    ) async throws -> BurstProbeResult
     func adaptiveSpeedTest(
         nodeName: String,
         throughProxy proxyAddress: String,
         target: SpeedTarget,
+        pilotHint: DownloadSample?,
+        profile: ScenarioProfile,
         settings: ControllerSettings,
         onProgress: @escaping @Sendable (_ phase: String, _ liveBytesPerSecond: Double?) -> Void
     ) async throws -> AdaptiveSpeedResult
+}
+
+public extension MihomoControlling {
+    func testNodeDelay(
+        _ node: String,
+        url: String,
+        expectedStatus: String?,
+        timeoutMs: Int,
+        settings: ControllerSettings
+    ) async throws -> Double {
+        try await testNodeDelay(node, settings: settings)
+    }
+
+    func testServiceProbe(
+        node: String,
+        probe: ServiceProbeID,
+        settings: ControllerSettings
+    ) async -> Double? {
+        try? await testNodeDelay(
+            node,
+            url: probe.probeURL,
+            expectedStatus: probe.expectedStatus,
+            timeoutMs: probe.timeoutMs,
+            settings: settings
+        )
+    }
 }
 
 public enum SnapshotParser {
@@ -47,10 +101,15 @@ public enum SnapshotParser {
             throw MihomoError.invalidResponse("缺少 proxies 字段")
         }
 
+        let rules = rulesObject?["rules"] as? [[String: Any]] ?? []
+        let defaultMatchGroup = rules.first(where: { ($0["type"] as? String)?.uppercased() == "MATCH" })?["proxy"] as? String
+
         var nodesByGroup: [String: [NodeDescriptor]] = [:]
-        let groups = proxyMap.compactMap { name, value -> ProxyGroup? in
+        var rawGroups: [(name: String, current: String, members: [String], leafCount: Int, subGroups: [String])] = []
+
+        for (name, value) in proxyMap {
             guard let members = value["all"] as? [String],
-                  (value["type"] as? String) == "Selector" else { return nil }
+                  (value["type"] as? String) == "Selector" else { continue }
 
             var seen = Set<String>()
             var leafNodes: [NodeDescriptor] = []
@@ -68,15 +127,40 @@ public enum SnapshotParser {
             }
 
             nodesByGroup[name] = leafNodes
-            return ProxyGroup(
+            rawGroups.append((
                 name: name,
-                type: "Selector",
                 current: value["now"] as? String ?? "",
                 members: members,
                 leafCount: leafNodes.count,
-                subGroupNames: subGroups
+                subGroups: subGroups
+            ))
+        }
+
+        // Compute main default route chain from MATCH / GLOBAL so we know which sub-groups are isolated (non-disruptive)
+        let mainEntry = (coreMode == "global") ? "GLOBAL" : (defaultMatchGroup ?? "PROXY")
+        let mainChainSet = Set(traceChain(startingAt: mainEntry, proxyMap: proxyMap))
+
+        let groups: [ProxyGroup] = rawGroups.map { item in
+            let chain = traceChain(startingAt: item.name, proxyMap: proxyMap)
+            let isDedicated = coreMode == "rule"
+                && !mainChainSet.contains(item.name)
+                && item.name != "GLOBAL"
+                && item.name != "PROXY"
+            return ProxyGroup(
+                name: item.name,
+                type: "Selector",
+                current: item.current,
+                members: item.members,
+                leafCount: item.leafCount,
+                subGroupNames: item.subGroups,
+                resolvedChain: chain,
+                isDedicatedSubGroup: isDedicated
             )
         }.sorted { lhs, rhs in
+            if coreMode == "rule" {
+                if lhs.name == "GLOBAL" && rhs.name != "GLOBAL" { return false }
+                if rhs.name == "GLOBAL" && lhs.name != "GLOBAL" { return true }
+            }
             if lhs.name == "PROXY" { return true }
             if rhs.name == "PROXY" { return false }
             if lhs.leafCount != rhs.leafCount {
@@ -90,7 +174,6 @@ public enum SnapshotParser {
             throw MihomoError.noUsableGroup
         }
 
-        let rules = rulesObject?["rules"] as? [[String: Any]] ?? []
         let ruleMatch = matchRule(forHost: speedHost, in: rules)
 
         var directRuleWarning: String?
@@ -104,13 +187,19 @@ public enum SnapshotParser {
             ? "GLOBAL"
             : (ruleMatch.flatMap { match in groups.first(where: { $0.name == match.proxy })?.name }
                 ?? groups.first(where: { $0.name == "PROXY" })?.name
+                ?? groups.first(where: { $0.name != "GLOBAL" && $0.leafCount > 0 })?.name
                 ?? groups.first?.name)
 
         let activeGroup = resolveEffectiveSelectorGroup(
             startingAt: initialCandidate,
+            coreMode: coreMode,
             groups: groups,
             nodesByGroup: nodesByGroup
         ) ?? groups.first?.name
+
+        if coreMode == "rule", activeGroup == "GLOBAL", directRuleWarning == nil {
+            directRuleWarning = "当前处于 RULE 模式，修改 GLOBAL 分组不会影响实际代理流量；请先在左上角切换为实际生效的代理分组，或在 Clash 中切为 Global 模式。"
+        }
 
         guard let activeGroup else {
             throw MihomoError.noUsableGroup
@@ -122,10 +211,28 @@ public enum SnapshotParser {
             groups: groups,
             nodesByGroup: nodesByGroup,
             activeGroupName: activeGroup,
+            defaultMatchGroupName: defaultMatchGroup,
             proxyAddress: proxyAddress,
             controllerDescription: controllerDescription,
             directRuleWarning: directRuleWarning
         )
+    }
+
+    private static func traceChain(startingAt startName: String, proxyMap: [String: [String: Any]]) -> [String] {
+        var chain: [String] = []
+        var cursor: String? = startName
+        var visited = Set<String>()
+
+        while let name = cursor, visited.insert(name).inserted {
+            chain.append(name)
+            guard let obj = proxyMap[name],
+                  let next = obj["now"] as? String,
+                  !next.isEmpty else {
+                break
+            }
+            cursor = next
+        }
+        return chain
     }
 
     public static func extractProxyAddress(from config: [String: Any]) throws -> String {
@@ -160,6 +267,7 @@ public enum SnapshotParser {
 
     private static func resolveEffectiveSelectorGroup(
         startingAt startName: String?,
+        coreMode: String,
         groups: [ProxyGroup],
         nodesByGroup: [String: [NodeDescriptor]]
     ) -> String? {
@@ -182,6 +290,10 @@ public enum SnapshotParser {
             }
         }
 
+        if coreMode == "rule",
+           let nonGlobal = groups.first(where: { $0.leafCount > 0 && $0.name != "GLOBAL" })?.name {
+            return nonGlobal
+        }
         return groups.first(where: { ($0.leafCount) > 0 })?.name ?? startName
     }
 
@@ -222,7 +334,7 @@ public enum SnapshotParser {
 public struct MihomoClient: MihomoControlling, Sendable {
     private let transport: HTTPTransport
     private let downloader: DownloadRunner
-    private let delayURL = "https://www.gstatic.com/generate_204"
+    private let defaultDelayURL = "https://www.gstatic.com/generate_204"
 
     public init(
         transport: HTTPTransport = HTTPTransport(),
@@ -295,11 +407,11 @@ public struct MihomoClient: MihomoControlling, Sendable {
         let path = makePath(
             "/group/\(group)/delay",
             query: [
-                URLQueryItem(name: "url", value: delayURL),
-                URLQueryItem(name: "timeout", value: "6000")
+                URLQueryItem(name: "url", value: defaultDelayURL),
+                URLQueryItem(name: "timeout", value: "5500")
             ]
         )
-        let data = try await transport.request(endpoint: endpoint, pathAndQuery: path, timeoutSeconds: 30)
+        let data = try await transport.request(endpoint: endpoint, pathAndQuery: path, timeoutSeconds: 28)
         let object = try JSONSerialization.jsonObject(with: data)
         guard let values = object as? [String: Any] else {
             throw MihomoError.invalidResponse("延迟测试结果不是对象")
@@ -315,15 +427,45 @@ public struct MihomoClient: MihomoControlling, Sendable {
     }
 
     public func testNodeDelay(_ node: String, settings: ControllerSettings) async throws -> Double {
-        let endpoint = try ControllerEndpoint.resolve(settings: settings)
-        let path = makePath(
-            "/proxies/\(node)/delay",
-            query: [
-                URLQueryItem(name: "url", value: delayURL),
-                URLQueryItem(name: "timeout", value: "5000")
-            ]
+        try await testNodeDelay(
+            node,
+            url: defaultDelayURL,
+            expectedStatus: "204",
+            timeoutMs: 4000,
+            settings: settings
         )
-        let data = try await transport.request(endpoint: endpoint, pathAndQuery: path, timeoutSeconds: 8)
+    }
+
+    public func testNodeDelay(
+        _ node: String,
+        url: String,
+        expectedStatus: String?,
+        timeoutMs: Int,
+        settings: ControllerSettings
+    ) async throws -> Double {
+        let endpoint = try ControllerEndpoint.resolve(settings: settings)
+        var queryItems = [
+            URLQueryItem(name: "url", value: url),
+            URLQueryItem(name: "timeout", value: String(timeoutMs))
+        ]
+        if let expectedStatus, !expectedStatus.isEmpty {
+            queryItems.append(URLQueryItem(name: "expected", value: expectedStatus))
+        }
+        let path = makePath("/proxies/\(node)/delay", query: queryItems)
+        let timeoutSec = max(3.0, Double(timeoutMs) / 1000.0 + 2.0)
+
+        let data: Data
+        do {
+            data = try await transport.request(endpoint: endpoint, pathAndQuery: path, timeoutSeconds: timeoutSec)
+        } catch let MihomoError.httpStatus(code, _) where code == 400 && expectedStatus != nil {
+            // Fallback for older Clash cores that do not recognize `expected` query parameter.
+            let fallbackPath = makePath("/proxies/\(node)/delay", query: [
+                URLQueryItem(name: "url", value: url),
+                URLQueryItem(name: "timeout", value: String(timeoutMs))
+            ])
+            data = try await transport.request(endpoint: endpoint, pathAndQuery: fallbackPath, timeoutSeconds: timeoutSec)
+        }
+
         let object = try jsonObject(data)
         guard let delay = object["delay"] as? NSNumber, delay.doubleValue > 0 else {
             throw MihomoError.invalidResponse("节点没有返回有效延迟")
@@ -342,19 +484,12 @@ public struct MihomoClient: MihomoControlling, Sendable {
         let nonce = UUID().uuidString
         let url = target.makeProbeURL(nonce: nonce)
 
-        let (process, readStderr) = try downloader.startRouteProbeProcess(url: url, proxyAddress: proxyAddress)
-
-        let terminateProbe: @Sendable () -> Void = {
-            if process.isRunning {
-                process.terminate()
-                process.waitUntilExit()
-            }
-        }
+        let probeHandle = try downloader.startRouteProbeStream(url: url, proxyAddress: proxyAddress)
 
         return try await withTaskCancellationHandler {
-            defer { terminateProbe() }
+            defer { probeHandle.cancel() }
 
-            let deadline = Date().addingTimeInterval(5)
+            let deadline = Date().addingTimeInterval(4.5)
             while Date() < deadline {
                 try Task.checkCancellation()
 
@@ -365,11 +500,11 @@ public struct MihomoClient: MihomoControlling, Sendable {
                        targetHost: target.host,
                        candidateNode: node
                    ) {
-                    terminateProbe()
+                    probeHandle.cancel()
                     return matched
                 }
 
-                if !process.isRunning {
+                if !probeHandle.isRunning {
                     if let connections = try? await fetchConnections(endpoint: endpoint),
                        let matched = try matchObservedConnection(
                            in: connections,
@@ -379,19 +514,139 @@ public struct MihomoClient: MihomoControlling, Sendable {
                        ) {
                         return matched
                     }
-                    let errDetail = readStderr()
+                    let errDetail = probeHandle.latestErrorDescription()
                     throw MihomoError.routeNotVerified(errDetail.isEmpty ? nil : errDetail)
                 }
 
-                try await Task.sleep(nanoseconds: 50_000_000)
+                try await Task.sleep(nanoseconds: 45_000_000)
             }
 
-            let errDetail = readStderr()
+            let errDetail = probeHandle.latestErrorDescription()
             throw MihomoError.routeNotVerified(errDetail.isEmpty ? nil : errDetail)
         } onCancel: {
-            if process.isRunning {
-                process.terminate()
+            probeHandle.cancel()
+        }
+    }
+
+    /// Stage 1 Fast Burst: concurrently streams data and verifies the active `/connections` route inline without extra probe requests.
+    public func fastBurstTest(
+        nodeName: String,
+        throughProxy proxyAddress: String,
+        target: SpeedTarget,
+        durationSeconds: Double = 1.5,
+        maxBytes: Int = 8_000_000,
+        settings: ControllerSettings,
+        onProgress: @escaping @Sendable (_ liveBytesPerSecond: Double?) -> Void
+    ) async throws -> BurstProbeResult {
+        let endpoint = try ControllerEndpoint.resolve(settings: settings)
+        let baseline = (try? await connectionIDs(endpoint: endpoint)) ?? []
+        let url = target.makeDownloadURL(bytes: maxBytes, nonce: UUID().uuidString)
+
+        final class RouteBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var result: Result<RouteVerification, Error>?
+
+            func store(_ value: Result<RouteVerification, Error>) {
+                lock.withLock {
+                    if result == nil {
+                        result = value
+                    }
+                }
             }
+
+            func load() -> Result<RouteVerification, Error>? {
+                lock.withLock { result }
+            }
+        }
+
+        let routeBox = RouteBox()
+
+        return try await withThrowingTaskGroup(of: StreamTrace?.self) { group in
+            group.addTask {
+                let trace = try await self.downloader.streamDownload(
+                    url: url,
+                    proxyAddress: proxyAddress,
+                    targetActiveDuration: durationSeconds,
+                    maxBytes: Double(maxBytes),
+                    maxWallTime: 12
+                ) { _, rate in
+                    onProgress(rate)
+                }
+                return trace
+            }
+
+            group.addTask {
+                let deadline = Date().addingTimeInterval(durationSeconds + 2.5)
+                while Date() < deadline && !Task.isCancelled {
+                    if let connections = try? await self.fetchConnections(endpoint: endpoint) {
+                        do {
+                            if let matched = try self.matchObservedConnection(
+                                in: connections,
+                                baseline: baseline,
+                                targetHost: target.host,
+                                candidateNode: nodeName
+                            ) {
+                                routeBox.store(.success(matched))
+                                return nil
+                            }
+                        } catch {
+                            routeBox.store(.failure(error))
+                            throw error
+                        }
+                    }
+                    try? await Task.sleep(nanoseconds: 55_000_000)
+                }
+                return nil
+            }
+
+            var capturedTrace: StreamTrace?
+            do {
+                while let outcome = try await group.next() {
+                    if let trace = outcome {
+                        capturedTrace = trace
+                        // Once the download finishes, stop the route watcher quickly after one final check.
+                        if routeBox.load() == nil,
+                           let connections = try? await self.fetchConnections(endpoint: endpoint) {
+                            if let matched = try self.matchObservedConnection(
+                                in: connections,
+                                baseline: baseline,
+                                targetHost: target.host,
+                                candidateNode: nodeName
+                            ) {
+                                routeBox.store(.success(matched))
+                            }
+                        }
+                        group.cancelAll()
+                        break
+                    }
+                }
+            } catch {
+                group.cancelAll()
+                throw error
+            }
+
+            guard let trace = capturedTrace else {
+                throw MihomoError.invalidDownloadResponse
+            }
+
+            let verifiedRoute: RouteVerification
+            switch routeBox.load() {
+            case .success(let route):
+                verifiedRoute = route
+            case .failure(let err):
+                throw err
+            case .none:
+                // Fallback quick route verification if short transfer closed before `/connections` snapshot saw it.
+                verifiedRoute = try await self.verifyRoute(
+                    for: nodeName,
+                    through: proxyAddress,
+                    target: target,
+                    settings: settings
+                )
+            }
+
+            let sample = ThroughputCalculator.calculateSingleStream(trace: trace)
+            return BurstProbeResult(sample: sample, route: verifiedRoute)
         }
     }
 
@@ -399,64 +654,116 @@ public struct MihomoClient: MihomoControlling, Sendable {
         nodeName: String,
         throughProxy proxyAddress: String,
         target: SpeedTarget,
+        pilotHint: DownloadSample? = nil,
+        profile: ScenarioProfile = .streaming,
         settings: ControllerSettings,
         onProgress: @escaping @Sendable (_ phase: String, _ liveBytesPerSecond: Double?) -> Void
     ) async throws -> AdaptiveSpeedResult {
-        onProgress("1 MB 预热估算", nil)
-        let pilotURL = target.makeDownloadURL(bytes: 2_000_000, nonce: UUID().uuidString)
-        let pilotTrace = try await downloader.streamDownload(
-            url: pilotURL,
-            proxyAddress: proxyAddress,
-            targetActiveDuration: 1.5,
-            maxBytes: 2_000_000,
-            maxWallTime: 12
-        ) { _, rate in
-            onProgress("预热探测中", rate)
+        let pilot: DownloadSample
+        if let pilotHint {
+            pilot = pilotHint
+        } else {
+            onProgress("1.5s 摸底预热", nil)
+            let pilotURL = target.makeDownloadURL(bytes: 3_000_000, nonce: UUID().uuidString)
+            let pilotTrace = try await downloader.streamDownload(
+                url: pilotURL,
+                proxyAddress: proxyAddress,
+                targetActiveDuration: 1.4,
+                maxBytes: 3_000_000,
+                maxWallTime: 12
+            ) { _, rate in
+                onProgress("摸底探测中", rate)
+            }
+            pilot = ThroughputCalculator.calculateSingleStream(trace: pilotTrace)
         }
-        let pilot = ThroughputCalculator.calculateSingleStream(trace: pilotTrace)
 
-        let adaptiveCap = min(32_000_000, max(3_000_000, Int(pilot.bytesPerSecond * 4.0)))
+        // Realtime profile focuses on Bufferbloat under 4-stream saturation without wasting 2x32MB single-stream transfers.
+        if profile == .realtime {
+            let perStreamCap = min(7_000_000, max(2_500_000, Int(pilot.bytesPerSecond * 0.9)))
+            onProgress("4 路满载抗膨胀压测", pilot.bytesPerSecond)
+            let (parallel, loadedDelay) = try await parallelDownloadWithLoadedLatency(
+                nodeName: nodeName,
+                perConnectionBytes: perStreamCap,
+                connections: 4,
+                durationSeconds: 2.5,
+                probeTwice: true,
+                throughProxy: proxyAddress,
+                target: target,
+                settings: settings,
+                onProgress: onProgress
+            )
+            var parallelErr: String?
+            if parallel.successfulStreams < parallel.totalStreams {
+                parallelErr = "并发仅 \(parallel.successfulStreams)/\(parallel.totalStreams) 路完成"
+            }
+            return AdaptiveSpeedResult(
+                pilot: pilot,
+                sampleSpeeds: [pilot.megabytesPerSecond],
+                parallelSpeed: parallel.megabytesPerSecond,
+                loadedDelayMs: loadedDelay,
+                adaptiveBytes: perStreamCap,
+                totalBytes: (pilotHint == nil ? pilot.bytes : 0) + parallel.bytes,
+                parallelError: parallelErr,
+                sparklineMBps: pilot.sparklineMBps
+            )
+        }
+
+        // Streaming / Bulk profile: 1 full steady-state single stream (paired with Stage 1 pilot or 2nd stream) + 4-way parallel
+        let adaptiveCap = min(28_000_000, max(3_000_000, Int(pilot.bytesPerSecond * 3.6)))
         let singleURL1 = target.makeDownloadURL(bytes: adaptiveCap, nonce: UUID().uuidString)
-        let singleURL2 = target.makeDownloadURL(bytes: adaptiveCap, nonce: UUID().uuidString)
 
-        onProgress("单连接第 1 轮", pilot.bytesPerSecond)
+        onProgress("稳态单连接测速", pilot.bytesPerSecond)
         let firstTrace = try await downloader.streamDownload(
             url: singleURL1,
             proxyAddress: proxyAddress,
-            targetActiveDuration: 3.5,
+            targetActiveDuration: 3.2,
             maxBytes: Double(adaptiveCap),
-            maxWallTime: 20
+            maxWallTime: 18
         ) { _, rate in
-            onProgress("单连接第 1 轮", rate)
+            onProgress("稳态单连接测速", rate)
         }
         let first = ThroughputCalculator.calculateSingleStream(trace: firstTrace)
 
-        onProgress("单连接第 2 轮", first.bytesPerSecond)
-        let secondTrace = try await downloader.streamDownload(
-            url: singleURL2,
-            proxyAddress: proxyAddress,
-            targetActiveDuration: 3.5,
-            maxBytes: Double(adaptiveCap),
-            maxWallTime: 20
-        ) { _, rate in
-            onProgress("单连接第 2 轮", rate)
+        var sampleSpeeds = [pilot.megabytesPerSecond, first.megabytesPerSecond]
+        var extraSingleBytes = 0.0
+        var chosenSparkline = first.sparklineMBps.isEmpty ? pilot.sparklineMBps : first.sparklineMBps
+
+        // Only run a confirmation 2nd full single-stream round if pilot and steady diverged significantly (>30%)
+        let avgFirst = (pilot.megabytesPerSecond + first.megabytesPerSecond) / 2.0
+        if avgFirst > 0, abs(first.megabytesPerSecond - pilot.megabytesPerSecond) / avgFirst > 0.30 {
+            let singleURL2 = target.makeDownloadURL(bytes: adaptiveCap, nonce: UUID().uuidString)
+            onProgress("单连接复核采样", first.bytesPerSecond)
+            let secondTrace = try await downloader.streamDownload(
+                url: singleURL2,
+                proxyAddress: proxyAddress,
+                targetActiveDuration: 2.8,
+                maxBytes: Double(adaptiveCap),
+                maxWallTime: 18
+            ) { _, rate in
+                onProgress("单连接复核采样", rate)
+            }
+            let second = ThroughputCalculator.calculateSingleStream(trace: secondTrace)
+            sampleSpeeds = [first.megabytesPerSecond, second.megabytesPerSecond]
+            extraSingleBytes = second.bytes
+            if !second.sparklineMBps.isEmpty {
+                chosenSparkline = second.sparklineMBps
+            }
         }
-        let second = ThroughputCalculator.calculateSingleStream(trace: secondTrace)
 
-        let sampleSpeeds = [first.megabytesPerSecond, second.megabytesPerSecond]
-
-        let perConnectionCap = min(12_000_000, max(3_000_000, Int(pilot.bytesPerSecond * 1.1)))
+        let perConnectionCap = min(10_000_000, max(2_500_000, Int(first.bytesPerSecond * 1.05)))
         var parallelSpeed: Double?
         var parallelError: String?
         var parallelBytes = 0.0
         var loadedDelayMs: Double?
 
-        onProgress("4 路并发与满载延迟", second.bytesPerSecond)
+        onProgress("4 路并发与满载延迟", first.bytesPerSecond)
         do {
             let (parallel, loadedDelay) = try await parallelDownloadWithLoadedLatency(
                 nodeName: nodeName,
                 perConnectionBytes: perConnectionCap,
                 connections: 4,
+                durationSeconds: 3.0,
+                probeTwice: false,
                 throughProxy: proxyAddress,
                 target: target,
                 settings: settings,
@@ -474,14 +781,16 @@ public struct MihomoClient: MihomoControlling, Sendable {
             parallelError = error.localizedDescription
         }
 
+        let newBytes = (pilotHint == nil ? pilot.bytes : 0) + first.bytes + extraSingleBytes + parallelBytes
         return AdaptiveSpeedResult(
             pilot: pilot,
             sampleSpeeds: sampleSpeeds,
             parallelSpeed: parallelSpeed,
             loadedDelayMs: loadedDelayMs,
             adaptiveBytes: adaptiveCap,
-            totalBytes: pilot.bytes + first.bytes + second.bytes + parallelBytes,
-            parallelError: parallelError
+            totalBytes: newBytes,
+            parallelError: parallelError,
+            sparklineMBps: chosenSparkline
         )
     }
 
@@ -489,6 +798,8 @@ public struct MihomoClient: MihomoControlling, Sendable {
         nodeName: String,
         perConnectionBytes: Int,
         connections: Int,
+        durationSeconds: Double,
+        probeTwice: Bool,
         throughProxy proxyAddress: String,
         target: SpeedTarget,
         settings: ControllerSettings,
@@ -508,8 +819,8 @@ public struct MihomoClient: MihomoControlling, Sendable {
                         firstDataTime = now
                     }
                     guard let first = firstDataTime,
-                          now - first >= 0.25,
-                          now - lastReportTime >= 0.2 else {
+                          now - first >= 0.22,
+                          now - lastReportTime >= 0.18 else {
                         return nil
                     }
                     lastReportTime = now
@@ -522,9 +833,19 @@ public struct MihomoClient: MihomoControlling, Sendable {
 
         let progressTracker = AggregateProgress()
         let loadedLatencyTask = Task<Double?, Never> {
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            try? await Task.sleep(nanoseconds: 850_000_000)
             guard !Task.isCancelled else { return nil }
-            return try? await self.testNodeDelay(nodeName, settings: settings)
+            let firstSample = try? await self.testNodeDelay(nodeName, settings: settings)
+            guard probeTwice, !Task.isCancelled else { return firstSample }
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            guard !Task.isCancelled else { return firstSample }
+            let secondSample = try? await self.testNodeDelay(nodeName, settings: settings)
+            switch (firstSample, secondSample) {
+            case let (a?, b?): return max(a, b)
+            case let (a?, nil): return a
+            case let (nil, b?): return b
+            case (nil, nil): return nil
+            }
         }
         defer { loadedLatencyTask.cancel() }
 
@@ -538,9 +859,9 @@ public struct MihomoClient: MihomoControlling, Sendable {
                         let trace = try await self.downloader.streamDownload(
                             url: url,
                             proxyAddress: proxyAddress,
-                            targetActiveDuration: 3.5,
+                            targetActiveDuration: durationSeconds,
                             maxBytes: Double(perConnectionBytes),
-                            maxWallTime: 22
+                            maxWallTime: 20
                         ) { bytes, _ in
                             if let aggRate = progressTracker.update(streamIndex: streamIndex, bytes: bytes) {
                                 onProgress("4 路并发测速中", aggRate)

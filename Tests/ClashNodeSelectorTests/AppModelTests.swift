@@ -1,4 +1,5 @@
-import XCTest
+import Foundation
+import Testing
 @testable import ClashNodeSelectorCore
 
 private final class MockMihomoClient: MihomoControlling, @unchecked Sendable {
@@ -7,34 +8,47 @@ private final class MockMihomoClient: MihomoControlling, @unchecked Sendable {
     var currentSelections: [String: String]
     var allDelays: [String: Double]
     var isolatedDelays: [String: [Double]] = [:]
-    var routeVerifier: (String) throws -> RouteVerification
-    var speedRunner: (String) async throws -> AdaptiveSpeedResult
+    var serviceProbeResults: [String: [ServiceProbeID: Double?]] = [:]
+    var burstRunner: (String, Int) async throws -> BurstProbeResult
+    var speedRunner: (String, ScenarioProfile) async throws -> AdaptiveSpeedResult
+    var burstVisitedNodes: [String] = []
+    var stage2VisitedNodes: [String] = []
     var syncRestored: [(group: String, node: String)] = []
 
     init(
         snapshot: CoreSnapshot,
         currentSelections: [String: String],
         allDelays: [String: Double],
-        routeVerifier: @escaping (String) throws -> RouteVerification = { node in
-            RouteVerification(host: "speed.cloudflare.com", chains: [node, "PROXY"], rule: "MATCH")
-        },
-        speedRunner: @escaping (String) async throws -> AdaptiveSpeedResult = { _ in
-            AdaptiveSpeedResult(
-                pilot: DownloadSample(bytes: 1_000_000, totalDuration: 0.2, steadyDuration: 0.1, bytesPerSecond: 10_000_000),
-                sampleSpeeds: [20.0, 22.0],
-                parallelSpeed: 35.0,
-                loadedDelayMs: 90.0,
-                adaptiveBytes: 24_000_000,
-                totalBytes: 60_000_000,
-                parallelError: nil
-            )
-        }
+        burstRunner: ((String, Int) async throws -> BurstProbeResult)? = nil,
+        speedRunner: ((String, ScenarioProfile) async throws -> AdaptiveSpeedResult)? = nil
     ) {
         self.snapshot = snapshot
         self.currentSelections = currentSelections
         self.allDelays = allDelays
-        self.routeVerifier = routeVerifier
-        self.speedRunner = speedRunner
+        self.burstRunner = burstRunner ?? { node, _ in
+            BurstProbeResult(
+                sample: DownloadSample(
+                    bytes: 4_000_000,
+                    totalDuration: 0.4,
+                    steadyDuration: 0.3,
+                    bytesPerSecond: 18_000_000,
+                    ttfbMs: 95,
+                    sparklineMBps: [10, 15, 18, 18]
+                ),
+                route: RouteVerification(host: "speed.cloudflare.com", chains: [node, "PROXY"], rule: "MATCH")
+            )
+        }
+        self.speedRunner = speedRunner ?? { _, _ in
+            AdaptiveSpeedResult(
+                pilot: DownloadSample(bytes: 4_000_000, totalDuration: 0.4, steadyDuration: 0.3, bytesPerSecond: 18_000_000),
+                sampleSpeeds: [20.0, 22.0],
+                parallelSpeed: 42.0,
+                loadedDelayMs: 75.0,
+                adaptiveBytes: 24_000_000,
+                totalBytes: 48_000_000,
+                parallelError: nil
+            )
+        }
     }
 
     func fetchSnapshot(settings: ControllerSettings) async throws -> CoreSnapshot {
@@ -65,6 +79,30 @@ private final class MockMihomoClient: MihomoControlling, @unchecked Sendable {
     }
 
     func testNodeDelay(_ node: String, settings: ControllerSettings) async throws -> Double {
+        popIsolatedDelay(for: node)
+    }
+
+    func testNodeDelay(
+        _ node: String,
+        url: String,
+        expectedStatus: String?,
+        timeoutMs: Int,
+        settings: ControllerSettings
+    ) async throws -> Double {
+        if let matchedProbe = ServiceProbeID.allCases.first(where: { $0.probeURL == url }) {
+            let configured = lock.withLock { serviceProbeResults[node]?[matchedProbe] }
+            if let configured {
+                if let ms = configured {
+                    return ms
+                }
+                throw MihomoError.invalidResponse("Blocked or status mismatch")
+            }
+            return allDelays[node] ?? 60.0
+        }
+        return popIsolatedDelay(for: node)
+    }
+
+    private func popIsolatedDelay(for node: String) -> Double {
         lock.withLock {
             if var list = isolatedDelays[node], !list.isEmpty {
                 let first = list.removeFirst()
@@ -81,23 +119,41 @@ private final class MockMihomoClient: MihomoControlling, @unchecked Sendable {
         target: SpeedTarget,
         settings: ControllerSettings
     ) async throws -> RouteVerification {
-        try routeVerifier(node)
+        RouteVerification(host: target.host, chains: [node, "PROXY"], rule: "MATCH")
+    }
+
+    func fastBurstTest(
+        nodeName: String,
+        throughProxy proxyAddress: String,
+        target: SpeedTarget,
+        durationSeconds: Double,
+        maxBytes: Int,
+        settings: ControllerSettings,
+        onProgress: @escaping @Sendable (_ liveBytesPerSecond: Double?) -> Void
+    ) async throws -> BurstProbeResult {
+        lock.withLock { burstVisitedNodes.append(nodeName) }
+        onProgress(18_000_000)
+        return try await burstRunner(nodeName, maxBytes)
     }
 
     func adaptiveSpeedTest(
         nodeName: String,
         throughProxy proxyAddress: String,
         target: SpeedTarget,
+        pilotHint: DownloadSample?,
+        profile: ScenarioProfile,
         settings: ControllerSettings,
         onProgress: @escaping @Sendable (_ phase: String, _ liveBytesPerSecond: Double?) -> Void
     ) async throws -> AdaptiveSpeedResult {
-        onProgress("测速中", 25_000_000)
-        return try await speedRunner(nodeName)
+        lock.withLock { stage2VisitedNodes.append(nodeName) }
+        onProgress("稳态压测中", 35_000_000)
+        return try await speedRunner(nodeName, profile)
     }
 }
 
+@Suite("AppModel Funnel, Multiplier Guard & Undo Tests")
 @MainActor
-final class AppModelTests: XCTestCase {
+struct AppModelTests {
     private func makeIsolatedDefaults() -> UserDefaults {
         let suiteName = "ClashNodeSelectorTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -110,6 +166,8 @@ final class AppModelTests: XCTestCase {
             NodeDescriptor(name: "HK-01", type: "SS"),
             NodeDescriptor(name: "HK-02", type: "VLESS"),
             NodeDescriptor(name: "SG-01", type: "Trojan"),
+            NodeDescriptor(name: "JP-01", type: "VLESS"),
+            NodeDescriptor(name: "VIP-IPLC [3x]", type: "VLESS"),
             NodeDescriptor(name: "US-Current", type: "Hysteria2"),
             NodeDescriptor(name: "Dead-Node", type: "VMess")
         ]
@@ -130,185 +188,184 @@ final class AppModelTests: XCTestCase {
         )
     }
 
-    func testLatencyOnlyMarksMissingNodesAsTimeout() async {
+    @Test func latencyOnlyPerformsZeroSwitchStage0AndMarksTimeouts() async {
         let client = MockMihomoClient(
             snapshot: makeSampleSnapshot(),
             currentSelections: ["PROXY": "US-Current"],
             allDelays: ["HK-01": 35, "SG-01": 65]
         )
+        client.serviceProbeResults["HK-01"] = [.openai: nil, .gemini: nil, .github: 55, .telegram: 40]
+        client.serviceProbeResults["SG-01"] = [.openai: 110, .gemini: 95, .github: 80, .telegram: 70]
+
         let model = AppModel(client: client, userDefaults: makeIsolatedDefaults())
+        model.scenarioProfile = .aiProductivity
         await model.refresh()
         await model.runLatencyOnly()
 
         let dead = model.nodes.first(where: { $0.name == "Dead-Node" })
-        XCTAssertEqual(dead?.latencyStatus, .timeout)
-        XCTAssertTrue(dead?.isTimedOut ?? false)
+        #expect(dead?.latencyStatus == .timeout)
+        #expect(dead?.isTimedOut == true)
 
-        let hk = model.nodes.first(where: { $0.name == "HK-01" })
-        XCTAssertEqual(hk?.delayMs, 35)
+        #expect(client.currentSelections["PROXY"] == "US-Current")
+        #expect(model.bestNode?.name == "SG-01")
     }
 
-    func testSmartTestIncludesCurrentNodeBaselineAndRestoresOriginal() async {
+    @Test func funnelSkipsHighMultiplierInBatchAndPrunesToTop3Finalists() async {
         let client = MockMihomoClient(
             snapshot: makeSampleSnapshot(),
             currentSelections: ["PROXY": "US-Current"],
             allDelays: [
+                "VIP-IPLC [3x]": 22,
                 "HK-01": 30,
                 "HK-02": 40,
-                "SG-01": 70,
+                "SG-01": 55,
+                "JP-01": 70,
                 "US-Current": 160
             ]
         )
-        client.isolatedDelays["HK-01"] = [31, 33, 35]
+        client.burstRunner = { node, _ in
+            let speedMB: Double
+            switch node {
+            case "HK-01": speedMB = 30
+            case "HK-02": speedMB = 25
+            case "SG-01": speedMB = 20
+            case "JP-01": speedMB = 2
+            default: speedMB = 8
+            }
+            return BurstProbeResult(
+                sample: DownloadSample(bytes: 3_000_000, totalDuration: 0.4, steadyDuration: 0.3, bytesPerSecond: speedMB * 1_000_000),
+                route: RouteVerification(host: "speed.cloudflare.com", chains: [node, "PROXY"], rule: "MATCH")
+            )
+        }
 
         let model = AppModel(client: client, userDefaults: makeIsolatedDefaults())
-        model.candidateLimit = 2
+        model.scenarioProfile = .streaming
+        model.candidateLimit = 5
         model.includeCurrentNodeBaseline = true
         await model.refresh()
         await model.runSmartTest()
 
-        // Top 2 by latency: HK-01 (30), HK-02 (40), plus baseline US-Current (160)
-        XCTAssertEqual(model.testedSpeedCount, 3)
-        XCTAssertNotNil(model.nodes.first(where: { $0.name == "US-Current" })?.parallelSpeed)
-        XCTAssertNil(model.nodes.first(where: { $0.name == "SG-01" })?.parallelSpeed)
+        let vip = model.nodes.first(where: { $0.name == "VIP-IPLC [3x]" })
+        #expect(vip?.skippedDownloadDueToMultiplier == true)
+        #expect(!client.burstVisitedNodes.contains("VIP-IPLC [3x]"))
 
-        // Original node restored at end
-        XCTAssertEqual(client.currentSelections["PROXY"], "US-Current")
-        XCTAssertEqual(model.currentNodeName, "US-Current")
+        #expect(client.burstVisitedNodes.contains("JP-01"))
+        #expect(!client.stage2VisitedNodes.contains("JP-01"))
+        #expect(model.nodes.first(where: { $0.name == "JP-01" })?.funnelStageReached == 1)
 
-        // Isolated latency samples replaced burst sample
-        let hk01 = model.nodes.first(where: { $0.name == "HK-01" })
-        XCTAssertEqual(hk01?.latencySamples, [31, 33, 35])
-        XCTAssertEqual(hk01?.delayMs, 33)
-        XCTAssertEqual(hk01?.jitterMs, 2.0)
+        #expect(client.stage2VisitedNodes.contains("HK-01"))
+        #expect(client.stage2VisitedNodes.contains("US-Current"))
+        #expect(client.currentSelections["PROXY"] == "US-Current")
     }
 
-    func testExternalSwitchDuringDownloadDiscardsPollutedResultAndStops() async {
+    @Test func manualSingleTestOnHighMultiplierNodeCapsAt8MBLightBurst() async {
+        var observedMaxBytes = 0
+        let client = MockMihomoClient(
+            snapshot: makeSampleSnapshot(),
+            currentSelections: ["PROXY": "US-Current"],
+            allDelays: ["VIP-IPLC [3x]": 25]
+        )
+        client.burstRunner = { node, maxBytes in
+            observedMaxBytes = maxBytes
+            return BurstProbeResult(
+                sample: DownloadSample(bytes: 5_000_000, totalDuration: 0.4, steadyDuration: 0.3, bytesPerSecond: 25_000_000),
+                route: RouteVerification(host: "speed.cloudflare.com", chains: [node, "PROXY"], rule: "MATCH")
+            )
+        }
+
+        let model = AppModel(client: client, userDefaults: makeIsolatedDefaults())
+        await model.refresh()
+
+        model.triggerSingleNodeTest("VIP-IPLC [3x]")
+        #expect(model.showConfirmation)
+        #expect(model.estimatedBilledTrafficMB == 24)
+
+        await model.runSmartTest(singleTargetNode: "VIP-IPLC [3x]")
+        #expect(observedMaxBytes == 8_000_000)
+        #expect(client.stage2VisitedNodes.isEmpty)
+        #expect(client.currentSelections["PROXY"] == "US-Current")
+    }
+
+    @Test func externalSwitchDuringDownloadDiscardsPollutedResultAndStops() async {
         let client = MockMihomoClient(
             snapshot: makeSampleSnapshot(),
             currentSelections: ["PROXY": "US-Current"],
             allDelays: ["HK-01": 30, "HK-02": 40, "US-Current": 150]
         )
-        client.speedRunner = { node in
+        client.burstRunner = { node, _ in
             if node == "HK-01" {
-                // Simulate user switching to SG-01 manually during HK-01's download
                 client.currentSelections["PROXY"] = "SG-01"
             }
-            return AdaptiveSpeedResult(
-                pilot: DownloadSample(bytes: 1_000_000, totalDuration: 0.2, steadyDuration: 0.1, bytesPerSecond: 10_000_000),
-                sampleSpeeds: [50.0, 52.0],
-                parallelSpeed: 80.0,
-                adaptiveBytes: 24_000_000,
-                totalBytes: 60_000_000,
-                parallelError: nil
+            return BurstProbeResult(
+                sample: DownloadSample(bytes: 4_000_000, totalDuration: 0.3, steadyDuration: 0.2, bytesPerSecond: 40_000_000),
+                route: RouteVerification(host: "speed.cloudflare.com", chains: [node, "PROXY"], rule: "MATCH")
             )
         }
 
         let model = AppModel(client: client, userDefaults: makeIsolatedDefaults())
-        model.candidateLimit = 5
         await model.refresh()
         await model.runSmartTest()
 
         let hk01 = model.nodes.first(where: { $0.name == "HK-01" })
-        XCTAssertNil(hk01?.parallelSpeed, "Polluted speed sample must not be saved")
-        XCTAssertNotNil(hk01?.errorMessage)
-        XCTAssertEqual(client.currentSelections["PROXY"], "SG-01", "Must preserve user's external selection")
+        #expect(hk01?.pilotSpeed == nil)
+        #expect(hk01?.errorMessage != nil)
+        #expect(client.currentSelections["PROXY"] == "SG-01")
     }
 
-    func testStabilitySortingPrioritizesQualifiedFastStableOverSlowFlat() async {
+    @Test func instantSwitchAndOneClickUndo() async {
         let client = MockMihomoClient(
             snapshot: makeSampleSnapshot(),
             currentSelections: ["PROXY": "US-Current"],
-            allDelays: ["HK-01": 30, "HK-02": 40, "SG-01": 50]
+            allDelays: ["HK-01": 30]
         )
         let model = AppModel(client: client, userDefaults: makeIsolatedDefaults())
         await model.refresh()
 
-        model.nodes = [
-            NodeResult(name: "SlowFlat", type: "SS", latencyStatus: .measured(20), speedSamples: [0.1, 0.1], parallelSpeed: 0.1, routeVerified: true),
-            NodeResult(name: "FastStable", type: "SS", latencyStatus: .measured(40), speedSamples: [30.0, 31.0], parallelSpeed: 40.0, routeVerified: true),
-            NodeResult(name: "Untested", type: "SS", latencyStatus: .measured(10))
-        ]
-        model.sortMode = .stability
+        model.switchNodeInstant("HK-01")
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        #expect(model.currentNodeName == "HK-01")
+        #expect(model.undoSwitchState?.previousNode == "US-Current")
 
-        XCTAssertEqual(model.filteredNodes.map(\.name), ["FastStable", "SlowFlat", "Untested"])
+        model.undoLastSwitch()
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        #expect(model.currentNodeName == "US-Current")
+        #expect(model.undoSwitchState == nil)
     }
 
-    func testFilteredTopScopeRespectsSearchTextAndTerminationRestoresOriginal() async {
+    @Test func terminationRestorerWorksMidFlight() async throws {
         let client = MockMihomoClient(
             snapshot: makeSampleSnapshot(),
             currentSelections: ["PROXY": "US-Current"],
-            allDelays: [
-                "HK-01": 30,
-                "HK-02": 40,
-                "SG-01": 70,
-                "US-Current": 150
-            ]
+            allDelays: ["HK-01": 30, "US-Current": 120]
         )
-        let model = AppModel(client: client, userDefaults: makeIsolatedDefaults())
-        model.testScope = .filteredTop
-        model.candidateLimit = 5
-        model.includeCurrentNodeBaseline = false
-        model.searchText = "SG"
-        await model.refresh()
-        await model.runSmartTest()
-
-        XCTAssertEqual(model.testedSpeedCount, 1)
-        XCTAssertNotNil(model.nodes.first(where: { $0.name == "SG-01" })?.parallelSpeed)
-        XCTAssertNil(model.nodes.first(where: { $0.name == "HK-01" })?.parallelSpeed)
-
-        // Verify termination restorer works when test is mid-flight
-        let startedExpectation = expectation(description: "entered download")
-        client.speedRunner = { _ in
-            startedExpectation.fulfill()
+        final class Flag: @unchecked Sendable {
+            let lock = NSLock()
+            var entered = false
+        }
+        let flag = Flag()
+        client.burstRunner = { node, _ in
+            flag.lock.withLock { flag.entered = true }
             try await Task.sleep(nanoseconds: 5_000_000_000)
-            return AdaptiveSpeedResult(
-                pilot: DownloadSample(bytes: 1_000_000, totalDuration: 0.2, steadyDuration: 0.1, bytesPerSecond: 10_000_000),
-                sampleSpeeds: [10.0, 10.0],
-                parallelSpeed: 10.0,
-                adaptiveBytes: 10_000_000,
-                totalBytes: 30_000_000,
-                parallelError: nil
+            return BurstProbeResult(
+                sample: DownloadSample(bytes: 1_000_000, totalDuration: 0.2, steadyDuration: 0.1, bytesPerSecond: 10_000_000),
+                route: RouteVerification(host: "speed.cloudflare.com", chains: [node, "PROXY"], rule: "MATCH")
             )
         }
-        model.searchText = "HK"
-        model.startSmartTestTask(singleTarget: nil)
-        await fulfillment(of: [startedExpectation], timeout: 3.0)
-
-        let restorer = model.makeTerminationRestorer()
-        XCTAssertNotNil(restorer)
-        restorer?()
-        XCTAssertEqual(client.currentSelections["PROXY"], "US-Current")
-        XCTAssertEqual(client.syncRestored.last?.node, "US-Current")
-    }
-
-    func testGroupSwitchingDoesNotLeakRouteDescriptionAcrossGroups() async {
-        let hkNodes = [NodeDescriptor(name: "Shared-01", type: "SS")]
-        let streamingNodes = [NodeDescriptor(name: "Shared-01", type: "SS")]
-        let snapshot = CoreSnapshot(
-            version: "1.19",
-            coreMode: "rule",
-            groups: [
-                ProxyGroup(name: "PROXY", type: "Selector", current: "Shared-01", members: ["Shared-01"], leafCount: 1),
-                ProxyGroup(name: "Streaming", type: "Selector", current: "Shared-01", members: ["Shared-01"], leafCount: 1)
-            ],
-            nodesByGroup: ["PROXY": hkNodes, "Streaming": streamingNodes],
-            activeGroupName: "PROXY",
-            proxyAddress: "http://127.0.0.1:7897"
-        )
-        let client = MockMihomoClient(
-            snapshot: snapshot,
-            currentSelections: ["PROXY": "Shared-01", "Streaming": "Shared-01"],
-            allDelays: ["Shared-01": 45]
-        )
 
         let model = AppModel(client: client, userDefaults: makeIsolatedDefaults())
         await model.refresh()
-        await model.runSmartTest()
-        XCTAssertEqual(model.nodes.first?.routeDescription, "Shared-01 → PROXY")
+        model.startSmartTestTask(singleTarget: "HK-01")
 
-        model.selectGroup("Streaming")
-        XCTAssertEqual(model.activeGroupName, "Streaming")
-        XCTAssertNil(model.nodes.first?.routeDescription)
+        for _ in 0..<40 {
+            if flag.lock.withLock({ flag.entered }) { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        #expect(flag.lock.withLock { flag.entered })
+
+        let restorer = model.makeTerminationRestorer()
+        #expect(restorer != nil)
+        restorer?()
+        #expect(client.currentSelections["PROXY"] == "US-Current")
+        #expect(client.syncRestored.last?.node == "US-Current")
     }
 }

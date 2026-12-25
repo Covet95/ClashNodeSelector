@@ -1,4 +1,145 @@
 import Foundation
+#if canImport(CFNetwork)
+import CFNetwork
+#endif
+
+public struct ProxyConfiguration: Equatable, Sendable {
+    public enum Scheme: String, Equatable, Sendable {
+        case http
+        case socks5
+    }
+
+    public let scheme: Scheme
+    public let host: String
+    public let port: Int
+    public let username: String?
+    public let password: String?
+
+    public var connectionProxyDictionary: [AnyHashable: Any] {
+        #if canImport(CFNetwork)
+        switch scheme {
+        case .http:
+            return [
+                kCFNetworkProxiesHTTPEnable as String: true,
+                kCFNetworkProxiesHTTPProxy as String: host,
+                kCFNetworkProxiesHTTPPort as String: port,
+                kCFNetworkProxiesHTTPSEnable as String: true,
+                kCFNetworkProxiesHTTPSProxy as String: host,
+                kCFNetworkProxiesHTTPSPort as String: port
+            ]
+        case .socks5:
+            return [
+                kCFNetworkProxiesSOCKSEnable as String: true,
+                kCFNetworkProxiesSOCKSProxy as String: host,
+                kCFNetworkProxiesSOCKSPort as String: port
+            ]
+        }
+        #else
+        switch scheme {
+        case .http:
+            return [
+                "HTTPEnable": 1,
+                "HTTPProxy": host,
+                "HTTPPort": port,
+                "HTTPSEnable": 1,
+                "HTTPSProxy": host,
+                "HTTPSPort": port
+            ]
+        case .socks5:
+            return [
+                "SOCKSEnable": 1,
+                "SOCKSProxy": host,
+                "SOCKSPort": port
+            ]
+        }
+        #endif
+    }
+
+    public var basicProxyAuthorizationHeader: String? {
+        guard scheme == .http, let username, !username.isEmpty else { return nil }
+        let raw = "\(username):\(password ?? "")"
+        return "Basic \(Data(raw.utf8).base64EncodedString())"
+    }
+
+    public static func parse(_ proxyAddress: String) throws -> ProxyConfiguration {
+        let trimmed = proxyAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: trimmed),
+              let rawScheme = components.scheme?.lowercased(),
+              let host = components.host,
+              !host.isEmpty,
+              let port = components.port,
+              port > 0 else {
+            throw MihomoError.invalidResponse("本地代理地址格式无效：\(proxyAddress)")
+        }
+
+        let scheme: Scheme
+        switch rawScheme {
+        case "http", "https":
+            scheme = .http
+        case "socks5", "socks5h", "socks":
+            scheme = .socks5
+        default:
+            throw MihomoError.invalidResponse("不支持的本地代理协议：\(rawScheme)")
+        }
+
+        let user = components.percentEncodedUser.flatMap { $0.removingPercentEncoding ?? $0 }
+        let pass = components.percentEncodedPassword.flatMap { $0.removingPercentEncoding ?? $0 }
+        return ProxyConfiguration(
+            scheme: scheme,
+            host: host,
+            port: port,
+            username: (user?.isEmpty == true) ? nil : user,
+            password: pass
+        )
+    }
+}
+
+public final class HoldProbeHandle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var session: URLSession?
+    private var task: URLSessionDataTask?
+    private var errorText: String?
+    private var finished = false
+
+    fileprivate init() {}
+
+    fileprivate func attach(session: URLSession, task: URLSessionDataTask) {
+        lock.withLock {
+            self.session = session
+            self.task = task
+        }
+    }
+
+    fileprivate func markCompleted(error: Error?) {
+        lock.withLock {
+            finished = true
+            if let error, (error as NSError).code != NSURLErrorCancelled {
+                errorText = error.localizedDescription
+            }
+        }
+    }
+
+    public var isRunning: Bool {
+        lock.withLock { !finished }
+    }
+
+    public func latestErrorDescription() -> String {
+        lock.withLock { errorText ?? "" }
+    }
+
+    public func cancel() {
+        let (activeTask, activeSession) = lock.withLock { () -> (URLSessionDataTask?, URLSession?) in
+            finished = true
+            let t = task
+            let s = session
+            task = nil
+            session = nil
+            return (t, s)
+        }
+        activeTask?.cancel()
+        activeSession?.invalidateAndCancel()
+    }
+}
 
 public struct DownloadRunner: Sendable {
     public init() {}
@@ -11,297 +152,393 @@ public struct DownloadRunner: Sendable {
         maxWallTime: Int = 25,
         onProgress: (@Sendable (_ bytes: Double, _ instantBytesPerSec: Double?) -> Void)? = nil
     ) async throws -> StreamTrace {
-        enum StopReason {
-            case completed
-            case timeWindowReached
-            case byteBudgetReached
-            case cancelled
+        guard let targetURL = URL(string: url) else {
+            throw MihomoError.invalidResponse("无效测速 URL：\(url)")
         }
-
-        final class RunnerState: @unchecked Sendable {
-            let lock = NSLock()
-            let launchTime: Double
-            var firstByteTime: Double?
-            var endTime: Double
-            var totalBytes: Double = 0
-            var ticks: [ThroughputTick] = []
-            var stderrData = Data()
-            var stopReason: StopReason = .completed
-            var lastReportTime: Double = 0
-            var terminateIssued = false
-            var resumed = false
-
-            init(launchTime: Double) {
-                self.launchTime = launchTime
-                self.endTime = launchTime
-            }
-        }
-
+        let proxyConfig = try ProxyConfiguration.parse(proxyAddress)
         let launchTime = ProcessInfo.processInfo.systemUptime
-        let state = RunnerState(launchTime: launchTime)
-        let process = Process()
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
 
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-        process.arguments = [
-            "--no-buffer",
-            "--silent",
-            "--show-error",
-            "--fail",
-            "--location",
-            "--header", "Cache-Control: no-cache, no-store",
-            "--noproxy", "",
-            "--proxy", proxyAddress,
-            "--connect-timeout", "8",
-            "--max-time", String(maxWallTime),
-            url
-        ]
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
+        let delegate = StreamingSessionDelegate(
+            proxyConfig: proxyConfig,
+            launchTime: launchTime,
+            targetActiveDuration: targetActiveDuration,
+            maxBytes: maxBytes,
+            onConnectionActive: nil,
+            onProgress: onProgress
+        )
 
-        let terminateIfNeeded: @Sendable (StopReason) -> Void = { reason in
-            state.lock.lock()
-            if state.stopReason == .completed {
-                state.stopReason = reason
-            }
-            let shouldTerminate = !state.terminateIssued
-            state.terminateIssued = true
-            state.lock.unlock()
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.connectionProxyDictionary = proxyConfig.connectionProxyDictionary
+        sessionConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+        sessionConfig.urlCache = nil
+        sessionConfig.httpCookieStorage = nil
+        sessionConfig.httpShouldSetCookies = false
+        sessionConfig.waitsForConnectivity = false
+        sessionConfig.timeoutIntervalForRequest = 8
+        sessionConfig.timeoutIntervalForResource = TimeInterval(maxWallTime)
 
-            if shouldTerminate && process.isRunning {
-                process.terminate()
-            }
+        let session = URLSession(configuration: sessionConfig, delegate: delegate, delegateQueue: nil)
+        var request = URLRequest(url: targetURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: TimeInterval(maxWallTime))
+        request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if let proxyAuth = proxyConfig.basicProxyAuthorizationHeader {
+            request.setValue(proxyAuth, forHTTPHeaderField: "Proxy-Authorization")
         }
+
+        let task = session.dataTask(with: request)
+        delegate.bind(task: task, session: session, maxWallTime: TimeInterval(maxWallTime))
 
         return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<StreamTrace, Error>) in
-                let group = DispatchGroup()
-                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-
-                // 1: process termination, 2: stdout EOF, 3: stderr EOF
-                group.enter()
-                group.enter()
-                group.enter()
-
-                let stdoutHandle = stdoutPipe.fileHandleForReading
-                let stderrHandle = stderrPipe.fileHandleForReading
-
-                stdoutHandle.readabilityHandler = { handle in
-                    let data = handle.availableData
-                    if data.isEmpty {
-                        handle.readabilityHandler = nil
-                        group.leave()
-                        return
-                    }
-
-                    let now = ProcessInfo.processInfo.systemUptime
-                    var shouldTerminateReason: StopReason?
-                    var reportSnapshot: (Double, Double?)?
-
-                    state.lock.lock()
-                    state.totalBytes += Double(data.count)
-                    state.endTime = now
-                    if state.firstByteTime == nil {
-                        state.firstByteTime = now
-                    }
-                    if state.ticks.isEmpty || (now - (state.ticks.last?.time ?? 0)) >= 0.04 {
-                        state.ticks.append(ThroughputTick(time: now, bytes: state.totalBytes))
-                    }
-                    if let fb = state.firstByteTime {
-                        if state.totalBytes >= maxBytes {
-                            shouldTerminateReason = .byteBudgetReached
-                        } else if (now - fb) >= targetActiveDuration {
-                            shouldTerminateReason = .timeWindowReached
-                        }
-                        if now - state.lastReportTime >= 0.2 {
-                            state.lastReportTime = now
-                            let dt = now - fb
-                            if dt >= 0.25 {
-                                reportSnapshot = (state.totalBytes, state.totalBytes / dt)
-                            }
-                        }
-                    }
-                    state.lock.unlock()
-
-                    if let reportSnapshot {
-                        onProgress?(reportSnapshot.0, reportSnapshot.1)
-                    }
-                    if let reason = shouldTerminateReason {
-                        terminateIfNeeded(reason)
-                    }
-                }
-
-                stderrHandle.readabilityHandler = { handle in
-                    let data = handle.availableData
-                    if data.isEmpty {
-                        handle.readabilityHandler = nil
-                        group.leave()
-                        return
-                    }
-                    state.lock.lock()
-                    if state.stderrData.count < 16_384 {
-                        state.stderrData.append(data.prefix(16_384 - state.stderrData.count))
-                    }
-                    state.lock.unlock()
-                }
-
-                timer.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100))
-                timer.setEventHandler {
-                    let now = ProcessInfo.processInfo.systemUptime
-                    state.lock.lock()
-                    let firstByte = state.firstByteTime
-                    state.lock.unlock()
-
-                    if let fb = firstByte, (now - fb) >= targetActiveDuration {
-                        terminateIfNeeded(.timeWindowReached)
-                    }
-                }
-
-                process.terminationHandler = { _ in
-                    timer.cancel()
-                    group.leave()
-                }
-
-                group.notify(queue: DispatchQueue.global(qos: .utility)) {
-                    timer.cancel()
-                    stdoutHandle.readabilityHandler = nil
-                    stderrHandle.readabilityHandler = nil
-
-                    state.lock.lock()
-                    guard !state.resumed else {
-                        state.lock.unlock()
-                        return
-                    }
-                    state.resumed = true
-                    let reason = state.stopReason
-                    let totalBytes = state.totalBytes
-                    let firstByte = state.firstByteTime ?? state.endTime
-                    let endTime = state.endTime
-                    var ticks = state.ticks
-                    if totalBytes > 0, (ticks.last?.bytes ?? 0) < totalBytes {
-                        ticks.append(ThroughputTick(time: endTime, bytes: totalBytes))
-                    }
-                    let stderrText = String(decoding: state.stderrData, as: UTF8.self)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    state.lock.unlock()
-
-                    switch reason {
-                    case .cancelled:
-                        continuation.resume(throwing: CancellationError())
-                    case .timeWindowReached, .byteBudgetReached:
-                        if totalBytes > 0 {
-                            continuation.resume(returning: StreamTrace(
-                                launchTime: state.launchTime,
-                                firstByteTime: firstByte,
-                                endTime: endTime,
-                                totalBytes: totalBytes,
-                                ticks: ticks
-                            ))
-                        } else {
-                            continuation.resume(throwing: MihomoError.invalidDownloadResponse)
-                        }
-                    case .completed:
-                        if process.terminationStatus == 0 && totalBytes > 0 {
-                            continuation.resume(returning: StreamTrace(
-                                launchTime: state.launchTime,
-                                firstByteTime: firstByte,
-                                endTime: endTime,
-                                totalBytes: totalBytes,
-                                ticks: ticks
-                            ))
-                        } else if !stderrText.isEmpty {
-                            continuation.resume(throwing: MihomoError.commandFailed(stderrText))
-                        } else {
-                            continuation.resume(throwing: MihomoError.invalidDownloadResponse)
-                        }
-                    }
-                }
-
-                do {
-                    try process.run()
-                    timer.resume()
-                    if Task.isCancelled {
-                        terminateIfNeeded(.cancelled)
-                    }
-                } catch {
-                    timer.cancel()
-                    stdoutHandle.readabilityHandler = nil
-                    stderrHandle.readabilityHandler = nil
-                    try? stdoutHandle.close()
-                    try? stderrHandle.close()
-                    state.lock.lock()
-                    let canResume = !state.resumed
-                    state.resumed = true
-                    state.lock.unlock()
-                    if canResume {
-                        continuation.resume(throwing: error)
-                    }
-                }
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.start(continuation: continuation)
             }
         } onCancel: {
-            terminateIfNeeded(.cancelled)
+            delegate.cancelExternally()
         }
     }
 
-    public func startRouteProbeProcess(
+    public func startRouteProbeStream(
         url: String,
         proxyAddress: String
-    ) throws -> (process: Process, readStderr: @Sendable () -> String) {
-        final class StderrBox: @unchecked Sendable {
-            private let lock = NSLock()
-            private var buffer = Data()
+    ) throws -> HoldProbeHandle {
+        guard let targetURL = URL(string: url) else {
+            throw MihomoError.invalidResponse("无效探测 URL：\(url)")
+        }
+        let proxyConfig = try ProxyConfiguration.parse(proxyAddress)
+        let handle = HoldProbeHandle()
+        let delegate = ProbeHoldDelegate(proxyConfig: proxyConfig, handle: handle)
 
-            func append(_ data: Data) {
-                lock.withLock {
-                    if buffer.count < 8192 {
-                        buffer.append(data.prefix(8192 - buffer.count))
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.connectionProxyDictionary = proxyConfig.connectionProxyDictionary
+        sessionConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+        sessionConfig.urlCache = nil
+        sessionConfig.httpCookieStorage = nil
+        sessionConfig.waitsForConnectivity = false
+        sessionConfig.timeoutIntervalForRequest = 5
+        sessionConfig.timeoutIntervalForResource = 8
+
+        let session = URLSession(configuration: sessionConfig, delegate: delegate, delegateQueue: nil)
+        var request = URLRequest(url: targetURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
+        if let proxyAuth = proxyConfig.basicProxyAuthorizationHeader {
+            request.setValue(proxyAuth, forHTTPHeaderField: "Proxy-Authorization")
+        }
+
+        let task = session.dataTask(with: request)
+        handle.attach(session: session, task: task)
+        task.resume()
+        return handle
+    }
+}
+
+private final class ProbeHoldDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let proxyConfig: ProxyConfiguration
+    private weak var handle: HoldProbeHandle?
+
+    init(proxyConfig: ProxyConfiguration, handle: HoldProbeHandle) {
+        self.proxyConfig = proxyConfig
+        self.handle = handle
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if challenge.protectionSpace.isProxy(),
+           let user = proxyConfig.username {
+            if challenge.previousFailureCount == 0 {
+                completionHandler(.useCredential, URLCredential(user: user, password: proxyConfig.password ?? "", persistence: .forSession))
+            } else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+            }
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        handle?.markCompleted(error: error)
+        session.finishTasksAndInvalidate()
+    }
+}
+
+private final class StreamingSessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private enum StopReason: Equatable {
+        case completed
+        case timeWindowReached
+        case byteBudgetReached
+        case httpError(Int)
+        case cancelled
+    }
+
+    private let lock = NSLock()
+    private let proxyConfig: ProxyConfiguration
+    private let launchTime: Double
+    private let targetActiveDuration: Double
+    private let maxBytes: Double
+    private let onConnectionActive: (@Sendable () -> Void)?
+    private let onProgress: (@Sendable (_ bytes: Double, _ instantBytesPerSec: Double?) -> Void)?
+
+    private var task: URLSessionDataTask?
+    private var session: URLSession?
+    private var timer: DispatchSourceTimer?
+    private var continuation: CheckedContinuation<StreamTrace, Error>?
+
+    private var firstByteTime: Double?
+    private var endTime: Double
+    private var totalBytes: Double = 0
+    private var ticks: [ThroughputTick] = []
+    private var lastReportTime: Double = 0
+    private var notifiedActive = false
+    private var stopReason: StopReason = .completed
+    private var stopIssued = false
+    private var resumed = false
+
+    init(
+        proxyConfig: ProxyConfiguration,
+        launchTime: Double,
+        targetActiveDuration: Double,
+        maxBytes: Double,
+        onConnectionActive: (@Sendable () -> Void)?,
+        onProgress: (@Sendable (_ bytes: Double, _ instantBytesPerSec: Double?) -> Void)?
+    ) {
+        self.proxyConfig = proxyConfig
+        self.launchTime = launchTime
+        self.endTime = launchTime
+        self.targetActiveDuration = targetActiveDuration
+        self.maxBytes = maxBytes
+        self.onConnectionActive = onConnectionActive
+        self.onProgress = onProgress
+    }
+
+    func bind(task: URLSessionDataTask, session: URLSession, maxWallTime: TimeInterval) {
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + .milliseconds(80), repeating: .milliseconds(80))
+        timer.setEventHandler { [weak self] in
+            self?.checkTimeouts(maxWallTime: maxWallTime)
+        }
+
+        lock.withLock {
+            self.task = task
+            self.session = session
+            self.timer = timer
+        }
+    }
+
+    func start(continuation: CheckedContinuation<StreamTrace, Error>) {
+        let (shouldCancelImmediately, activeTask, activeTimer) = lock.withLock { () -> (Bool, URLSessionDataTask?, DispatchSourceTimer?) in
+            self.continuation = continuation
+            return (self.stopReason == .cancelled, self.task, self.timer)
+        }
+
+        if shouldCancelImmediately {
+            finishOnce(with: .failure(CancellationError()))
+            return
+        }
+
+        activeTimer?.resume()
+        activeTask?.resume()
+    }
+
+    func cancelExternally() {
+        requestStop(reason: .cancelled)
+    }
+
+    private func checkTimeouts(maxWallTime: TimeInterval) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let (fb, elapsedWall) = lock.withLock { (firstByteTime, now - launchTime) }
+        if let fb, (now - fb) >= targetActiveDuration {
+            requestStop(reason: .timeWindowReached)
+        } else if elapsedWall >= maxWallTime {
+            requestStop(reason: fb != nil ? .timeWindowReached : .completed)
+        }
+    }
+
+    private func requestStop(reason: StopReason) {
+        let taskToCancel: URLSessionDataTask? = lock.withLock {
+            if case .completed = stopReason {
+                stopReason = reason
+            } else if case .cancelled = reason {
+                stopReason = .cancelled
+            }
+            guard !stopIssued else { return nil }
+            stopIssued = true
+            return task
+        }
+        taskToCancel?.cancel()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if challenge.protectionSpace.isProxy(),
+           let user = proxyConfig.username {
+            if challenge.previousFailureCount == 0 {
+                let cred = URLCredential(user: user, password: proxyConfig.password ?? "", persistence: .forSession)
+                completionHandler(.useCredential, cred)
+            } else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+            }
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            requestStop(reason: .httpError(http.statusCode))
+            completionHandler(.cancel)
+            return
+        }
+
+        let fireActive: Bool = lock.withLock {
+            guard !notifiedActive else { return false }
+            notifiedActive = true
+            return true
+        }
+        if fireActive {
+            onConnectionActive?()
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !data.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        var stopTrigger: StopReason?
+        var progressSnapshot: (Double, Double?)?
+        var fireActive = false
+
+        lock.withLock {
+            if !notifiedActive {
+                notifiedActive = true
+                fireActive = true
+            }
+            totalBytes += Double(data.count)
+            endTime = now
+            if firstByteTime == nil {
+                firstByteTime = now
+            }
+            if ticks.isEmpty || (now - (ticks.last?.time ?? 0)) >= 0.04 {
+                ticks.append(ThroughputTick(time: now, bytes: totalBytes))
+            }
+            if let fb = firstByteTime {
+                if totalBytes >= maxBytes {
+                    stopTrigger = .byteBudgetReached
+                } else if (now - fb) >= targetActiveDuration {
+                    stopTrigger = .timeWindowReached
+                }
+                if now - lastReportTime >= 0.18 {
+                    lastReportTime = now
+                    let dt = now - fb
+                    if dt >= 0.20 {
+                        progressSnapshot = (totalBytes, totalBytes / dt)
                     }
                 }
             }
+        }
 
-            func string() -> String {
-                lock.withLock {
-                    String(decoding: buffer, as: UTF8.self)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
+        if fireActive {
+            onConnectionActive?()
+        }
+        if let progressSnapshot {
+            onProgress?(progressSnapshot.0, progressSnapshot.1)
+        }
+        if let stopTrigger {
+            requestStop(reason: stopTrigger)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let snapshot: (StopReason, Double, Double, Double, [ThroughputTick]) = lock.withLock {
+            let fb = firstByteTime ?? endTime
+            var finalTicks = ticks
+            if totalBytes > 0, (finalTicks.last?.bytes ?? 0) < totalBytes {
+                finalTicks.append(ThroughputTick(time: endTime, bytes: totalBytes))
+            }
+            return (stopReason, totalBytes, fb, endTime, finalTicks)
+        }
+
+        let (reason, bytes, firstByte, finalEnd, finalTicks) = snapshot
+
+        switch reason {
+        case .cancelled:
+            finishOnce(with: .failure(CancellationError()))
+        case .httpError(let code):
+            finishOnce(with: .failure(MihomoError.commandFailed("测速源返回 HTTP \(code)")))
+        case .timeWindowReached, .byteBudgetReached:
+            if bytes > 0 {
+                finishOnce(with: .success(StreamTrace(
+                    launchTime: launchTime,
+                    firstByteTime: firstByte,
+                    endTime: finalEnd,
+                    totalBytes: bytes,
+                    ticks: finalTicks
+                )))
+            } else {
+                finishOnce(with: .failure(MihomoError.invalidDownloadResponse))
+            }
+        case .completed:
+            if let error {
+                let nsErr = error as NSError
+                if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                    finishOnce(with: .failure(CancellationError()))
+                } else if bytes > 0 && nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorTimedOut {
+                    finishOnce(with: .success(StreamTrace(
+                        launchTime: launchTime,
+                        firstByteTime: firstByte,
+                        endTime: finalEnd,
+                        totalBytes: bytes,
+                        ticks: finalTicks
+                    )))
+                } else {
+                    finishOnce(with: .failure(MihomoError.commandFailed(error.localizedDescription)))
                 }
+            } else if bytes > 0 {
+                finishOnce(with: .success(StreamTrace(
+                    launchTime: launchTime,
+                    firstByteTime: firstByte,
+                    endTime: finalEnd,
+                    totalBytes: bytes,
+                    ticks: finalTicks
+                )))
+            } else {
+                finishOnce(with: .failure(MihomoError.invalidDownloadResponse))
             }
         }
+    }
 
-        let process = Process()
-        let stderrPipe = Pipe()
-        let stderrBox = StderrBox()
-
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-        process.arguments = [
-            "--silent", "--show-error", "--fail", "--location",
-            "--noproxy", "",
-            "--proxy", proxyAddress,
-            "--limit-rate", "32K",
-            "--connect-timeout", "5",
-            "--max-time", "10",
-            "--output", "/dev/null",
-            url
-        ]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = stderrPipe
-
-        let stderrHandle = stderrPipe.fileHandleForReading
-        stderrHandle.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            stderrBox.append(data)
+    private func finishOnce(with result: Result<StreamTrace, Error>) {
+        let (cont, activeTimer, activeSession) = lock.withLock { () -> (CheckedContinuation<StreamTrace, Error>?, DispatchSourceTimer?, URLSession?) in
+            guard !resumed else { return (nil, nil, nil) }
+            resumed = true
+            let c = continuation
+            let t = timer
+            let s = session
+            continuation = nil
+            timer = nil
+            session = nil
+            task = nil
+            return (c, t, s)
         }
-
-        try process.run()
-
-        let readStderr: @Sendable () -> String = {
-            stderrHandle.readabilityHandler = nil
-            return stderrBox.string()
+        activeTimer?.cancel()
+        activeSession?.finishTasksAndInvalidate()
+        guard let cont else { return }
+        switch result {
+        case .success(let trace):
+            cont.resume(returning: trace)
+        case .failure(let error):
+            cont.resume(throwing: error)
         }
-        return (process, readStderr)
     }
 }

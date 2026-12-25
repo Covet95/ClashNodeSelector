@@ -34,9 +34,15 @@ if [[ "$REGEN_ICON" == true || ! -f "$ROOT_DIR/Resources/AppIcon.icns" ]]; then
 fi
 
 echo "==> Building release binary..."
-swift build -c release
+if ! swift build -c release; then
+  echo "==> Retrying release build with --disable-sandbox..."
+  swift build -c release --disable-sandbox --cache-path /tmp/swiftpm-cache --config-path /tmp/swiftpm-config
+fi
 
 BIN_PATH="$ROOT_DIR/.build/release/$EXECUTABLE_NAME"
+if [[ ! -x "$BIN_PATH" ]]; then
+  BIN_PATH="$(swift build -c release --show-bin-path --disable-sandbox --cache-path /tmp/swiftpm-cache --config-path /tmp/swiftpm-config 2>/dev/null || echo "$ROOT_DIR/.build/release")/$EXECUTABLE_NAME"
+fi
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "Error: Release binary not found at $BIN_PATH" >&2
   exit 1

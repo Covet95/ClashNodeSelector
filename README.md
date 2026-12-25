@@ -1,20 +1,22 @@
-# Clash Node Selector
+# Clash Node Selector (Clash 节点测速顾问)
 
-A native macOS utility for comparing the real download performance of nodes exposed by a local Clash Verge / Mihomo core.
+A native macOS workbench and Menu Bar assistant for comparing the real-world scenario performance, service unlock reachability, and steady-state throughput of nodes exposed by a local Clash Verge / Mihomo core.
 
-## What it measures
+## Core Capabilities (v0.4)
 
-1. **Availability and latency screening** — queries the selected Mihomo Selector group's delay endpoint and distinguishes timed-out nodes from untested nodes.
-2. **Route verification** — sends a rate-limited probe through the local mixed/HTTP/SOCKS proxy and inspects Mihomo's `/connections` API via native Unix socket / HTTP IPC. A speed sample is accepted only when the observed proxy chain contains the candidate node.
-3. **Isolated latency and jitter** — performs three isolated per-node delay samples (median and mean consecutive difference) to avoid bulk-screening burst skew.
-4. **Steady-state single-connection download** — runs a short pilot check followed by two adaptive steady-state downloads (up to 3.5s active transfer / 32 MB each), trimming handshake and warmup windows.
-5. **Concurrent download & loaded latency** — runs four concurrent downloads using the same post-handshake steady-state window and takes a loaded delay sample mid-transfer.
-
-## Safety and traffic
-
-- Supports local Mihomo Unix sockets and HTTP `external-controller` (with optional Secret and proxy auth). Does not read or upload subscription URLs or credentials.
-- Temporarily switches the selected node only in the active Selector group, checks for external user changes before committing results, and restores the original selection after every candidate and on app quit.
-- Shows a conservative maximum traffic estimate before testing and supports testing a single node, filtered nodes, or including the current node as a baseline.
+1. **Three-Stage Progressive Funnel**
+   - **Stage 0 (Zero-Switch Probe)**: Uses Mihomo's `/proxies/{node}/delay?expected=...` endpoint concurrently without switching your active proxy group to measure multi-sample jitter, timeout loss rate, and target service unlock status (`YouTube`, `TikTok`, `Disney+`, `OpenAI API`, `Google Gemini`, `GitHub API`, `Telegram`).
+   - **Stage 1 (1.5s Fast Burst + Inline Route Verification)**: Streams data via native in-process `URLSession` (HTTP & SOCKS5 proxy support, zero `/usr/bin/curl` child processes) while concurrently verifying `/connections` route chains and pruning slow stragglers early.
+   - **Stage 2 (Finalist Steady-State & Anti-Bufferbloat)**: Runs full steady-state single-stream, 4-stream parallel throughput, and mid-load latency probes (`ΔL` Bufferbloat detection) only on Top 3 finalists.
+2. **Three Scenario Scoring Profiles (`0–100`)**
+   - **流媒体 / 下载 (`Streaming`)**: Prioritizes steady-state single-stream and 4-stream throughput plus `YouTube / TikTok / Disney+` reachability.
+   - **AI / 研发办公 (`AI & Dev`)**: Prioritizes `OpenAI` (`401` vs `403` verification), `Gemini` (`200` vs `302` region check), `GitHub API`, `Telegram`, and fast TTFB using lightweight `< 6 MB` bursts.
+   - **低延迟会议 / 游戏 (`Real-Time`)**: Prioritizes low idle latency, low jitter, zero packet loss, and minimal Bufferbloat (`loadedDelayMs - delayMs`).
+3. **High-Multiplier Traffic Guard & Anti-Gaming CDN**
+   - Strips protocol noise (`Hysteria2`, `IPv6`, `HTTP/2`, `10Gbps`) before parsing traffic multipliers (`0.2x`, `[2x]`, `倍率:2.5`, `×3`). Automatically skips heavy downloads on `> 1.5x` nodes in batch runs and caps manual single-node high-multiplier tests at `8 MB`.
+   - Supports one-click switching between **Cloudflare** and **Apple CDN (`mensura.cdn-apple.com`, macOS `networkQuality`)** to cross-check CDN peering optimization.
+4. **Menu Bar Resident + Frictionless Undo UX**
+   - Lives in the macOS Menu Bar even after closing the main workbench window, with one-click instant node switching and a non-blocking **Undo** banner.
 
 ## Build, Test & Package
 
@@ -24,8 +26,4 @@ swift build -c release
 ./scripts/package_app.sh --install
 ```
 
-`./scripts/package_app.sh --install` packages `Clash测速助手.app` with `AppIcon.icns`, signs it ad-hoc, and installs it to `~/Applications/Clash测速助手.app`.
-
-## Current limitations
-
-This version focuses on download throughput and loaded HTTP 204 latency. Upload throughput, UDP packet loss, and multi-day historical charts are not implemented. Results depend on the configured speed-test endpoint (Cloudflare by default, or a custom URL in Settings).
+`./scripts/package_app.sh --install` builds `Clash测速助手.app`, signs it ad-hoc, and installs it to `~/Applications/Clash测速助手.app`.
